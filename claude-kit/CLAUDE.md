@@ -1,6 +1,6 @@
-# Website Improvement System (WIS) Project Instructions
+# Website Intelligence Sentinel (WIS) Project Instructions
 
-This repository uses the Website Improvement System (WIS) protocol suite to keep technical SEO, AEO/GEO readiness, content discovery, copy/design quality, and post-deploy verification deterministic.
+This repository uses the Website Intelligence Sentinel (WIS) protocol suite to keep technical SEO, AEO/GEO readiness, content discovery, copy/design quality, and post-deploy verification deterministic.
 
 ## Core Operating Rules
 
