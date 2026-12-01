@@ -1,0 +1,14 @@
+# Northstar Studio
+
+> Independent brand identity and web engineering studio helping product teams ship clear, fast websites.
+
+## Key Pages
+
+- [Northstar Studio Home](https://example.com/): Studio overview, selected client work, and contact details.
+- [Design and Web Services](https://example.com/services): Brand systems, design engineering, and technical SEO audits.
+- [Selected Case Studies](https://example.com/case-studies): Measured redesign outcomes for SaaS and climate hardware teams.
+- [About Northstar Studio](https://example.com/about): Team principles, working cadence, and studio location.
+
+## Full Index
+
+- [Full Site Knowledge Index](https://example.com/llms-full.txt): Complete page titles, summaries, and section outline.

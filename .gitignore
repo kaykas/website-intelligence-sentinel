@@ -1,0 +1,13 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.local
+.env.*.local
+.wis/
+*.log
+.DS_Store
+wis-dashboard.html
+examples/studio-site/wis-dashboard.html
+examples/studio-site/.wis/
+.hygiene-denylist.local

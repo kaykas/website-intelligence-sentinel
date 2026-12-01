@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Run unit and integration tests
+        run: npm test
+
+      - name: Run OSS hygiene scan
+        run: npm run hygiene
+
+      - name: Dogfood WIS quality gates
+        run: |
+          node bin/wis.mjs gate README.md docs claude-kit examples/studio-site
+          node bin/wis.mjs dashboard --dir examples/studio-site --gsc examples/studio-site/sample-gsc.csv --out /tmp/wis-ci-dashboard.html
+          node bin/wis.mjs gate /tmp/wis-ci-dashboard.html

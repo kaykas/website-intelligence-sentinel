@@ -1,0 +1,21 @@
+# Northstar Studio (Full Index)
+
+> Independent brand identity and web engineering studio helping product teams ship clear, fast websites.
+
+Canonical origin: https://example.com
+
+## Northstar Studio: Brand Systems and Web Engineering
+URL: https://example.com/
+Summary: Northstar Studio partners with software and hardware teams to design clear brand systems and fast, accessible marketing sites.
+
+## Services: Brand Identity, Design Systems, and Web Builds
+URL: https://example.com/services
+Summary: Fixed-scope engagements covering identity design, component libraries, technical SEO foundations, and launch readiness.
+
+## Selected Case Studies from Northstar Studio
+URL: https://example.com/case-studies
+Summary: Before-and-after metrics from recent website rebuilds, performance cleanups, and documentation launches.
+
+## About Northstar Studio
+URL: https://example.com/about
+Summary: A small team of designers and engineers working in focused four-week cycles with direct client collaboration.

@@ -1,0 +1,51 @@
+{
+  "name": "wis-oss",
+  "version": "0.1.0",
+  "description": "Website Improvement System (WIS): open-source protocols, CLI, and MCP server for SEO, AEO/GEO, topic discovery, anti-AI quality gates, and post-deploy verification.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "wis": "./bin/wis.mjs"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "bin",
+    "dist",
+    "claude-kit",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "hygiene": "node scripts/check-oss-hygiene.mjs",
+    "dogfood": "npm run build && node bin/wis.mjs gate README.md CONTRIBUTING.md SECURITY.md docs claude-kit examples/studio-site"
+  },
+  "keywords": [
+    "seo",
+    "aeo",
+    "geo",
+    "llms-txt",
+    "mcp",
+    "claude-code",
+    "website-optimization",
+    "quality-gate",
+    "cli"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

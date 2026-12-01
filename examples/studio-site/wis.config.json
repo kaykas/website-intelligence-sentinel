@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "siteName": "Northstar Studio",
+  "siteUrl": "https://example.com",
+  "description": "Independent brand identity and web engineering studio helping product teams ship clear, fast websites.",
+  "contentDirs": ["src"],
+  "publicDir": "public",
+  "stateDir": ".wis",
+  "routes": ["/", "/services", "/case-studies", "/about"],
+  "aeo": {
+    "trainCrawlers": [
+      "GPTBot",
+      "ClaudeBot",
+      "CCBot",
+      "Bytespider",
+      "Amazonbot",
+      "Google-Extended",
+      "Applebot-Extended"
+    ],
+    "citeCrawlers": [
+      "OAI-SearchBot",
+      "ChatGPT-User",
+      "Claude-SearchBot",
+      "Claude-User",
+      "PerplexityBot",
+      "Perplexity-User",
+      "Bingbot",
+      "Googlebot",
+      "Applebot"
+    ],
+    "coreLinks": [
+      {
+        "title": "Northstar Studio Home",
+        "url": "https://example.com/",
+        "description": "Studio overview, selected client work, and contact details."
+      },
+      {
+        "title": "Design and Web Services",
+        "url": "https://example.com/services",
+        "description": "Brand systems, design engineering, and technical SEO audits."
+      },
+      {
+        "title": "Selected Case Studies",
+        "url": "https://example.com/case-studies",
+        "description": "Measured redesign outcomes for SaaS and climate hardware teams."
+      }
+    ]
+  },
+  "connectors": {
+    "searchConsole": "mock",
+    "analytics": "mock",
+    "indexing": "mock",
+    "crawler": "mock",
+    "llm": "mock"
+  },
+  "qualityGates": {
+    "copyEnabled": true,
+    "designEnabled": true,
+    "maxUppercaseRules": 2,
+    "ignorePaths": ["node_modules", "dist", ".git", ".wis"]
+  }
+}
