@@ -62,7 +62,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'wis_gate',
     description:
-      'Run fail-closed anti-AI copy gate (34+ writing tells) and anti-AI design-tells gate (20 deterministic UI/CSS/a11y checks).',
+      'Run fail-closed anti-AI copy gate (34+ writing tells) and anti-AI design-tells gate (18 deterministic UI/CSS/a11y checks).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -101,7 +101,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         routes: {
           type: 'array',
           items: { type: 'string' },
-          description: 'List of routes to smoke-test (defaults to ["/"]).',
+          description: 'List of routes to smoke-test (defaults to config.routes).',
         },
         dir: { type: 'string', description: 'Site root directory for recording the receipt.' },
         record: { type: 'boolean', description: 'Append LaneResultV1 receipt to .wis/receipts.jsonl.' },

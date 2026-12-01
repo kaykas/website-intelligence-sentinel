@@ -131,8 +131,8 @@ function copyClaudeKit(targetDir: string, force: boolean): string[] {
     const mcpSnippet = {
       mcpServers: {
         wis: {
-          command: 'npx',
-          args: ['wis', 'mcp', '--dir', '.'],
+          command: 'node',
+          args: ['./node_modules/wis-oss/bin/wis.mjs', 'mcp', '--dir', '.'],
         },
       },
     };

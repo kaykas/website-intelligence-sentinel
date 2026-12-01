@@ -265,7 +265,7 @@ export const COPY_TELL_RULES: CopyRule[] = [
   },
 ];
 
-// Design-tell regexes (20 deterministic checks)
+// Design-tell regexes (18 deterministic checks)
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
 const JSX_COMMENT_RE = /\{\s*\/\*[\s\S]*?\*\/\s*\}/g;
 const BLOCK_COMMENT_RE = /\/\*[\s\S]*?\*\//g;

@@ -36,7 +36,7 @@ Every external data source in WIS sits behind a typed Service Provider Interface
 set -a
 source .env
 set +a
-npx wis topics --dir .
+npx --no-install wis topics --dir .
 ```
 
 If a configured connector is missing its environment variables, `connector.status()` reports `mode: "unconfigured"` along with the exact missing variable names, and local commands continue gracefully without crashing.
@@ -50,8 +50,8 @@ You do not need OAuth or service-account credentials to feed real Search Console
 3. Run:
 
 ```bash
-npx wis topics --dir . --gsc ./Queries.csv
-npx wis dashboard --dir . --gsc ./Queries.csv
+npx --no-install wis topics --dir . --gsc ./Queries.csv
+npx --no-install wis dashboard --dir . --gsc ./Queries.csv
 ```
 
 The built-in CSV parser accepts standard GSC columns (`Query`/`Top queries`, optional `Page`/`URL`, `Clicks`, `Impressions`, `CTR`, and `Position`).

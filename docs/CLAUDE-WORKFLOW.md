@@ -4,11 +4,14 @@ This guide walks through using WIS alongside Claude Code while designing and bui
 
 ## 1. Install the Claude Code Kit in Your Site Repo
 
-Inside your website repository:
+Inside your website repository, install `wis-oss` locally first (this avoids colliding with the unrelated `wis` package on npm) and run `init`:
 
 ```bash
-npx wis init --name "Acme Studio" --url "https://example.com" --claude
+npm install -D wis-oss
+npx --no-install wis init --name "Acme Studio" --url "https://example.com" --claude
 ```
+
+If you are installing from a local checkout before npm publish, run `npm install -D /path/to/wis-oss` first.
 
 Check that these files were created:
 
@@ -44,7 +47,7 @@ Run:
 Or directly from your terminal:
 
 ```bash
-npx wis aeo-init
+npx --no-install wis aeo-init
 ```
 
 WIS scaffolds:
@@ -63,7 +66,7 @@ After Claude drafts a new landing page, blog post, or React component, run:
 
 WIS checks both prose and markup deterministically:
 
-- **Copy gate**: flags 34+ AI writing tells, filler openers, and em-dash punctuation. Run `npx wis gate --fix` to scrub deterministic copy tells automatically, then polish the wording by hand.
+- **Copy gate**: flags 34+ AI writing tells, filler openers, and em-dash punctuation. Run `npx --no-install wis gate --fix` to scrub deterministic copy tells automatically, then polish the wording by hand.
 - **Design-tells gate**: catches stacked uppercase eyebrow kickers, mechanical `STEP 01` badges, thick left-border accent rails, mid-headline color spans, unearned blur glassmorphism, generic indigo/violet gradients, pulsing status dots, `transition: all`, missing `focus-visible` outlines, clickable `<div>` elements, and inert `href="#"` links.
 
 Do not commit until `/wis-gate` passes with zero findings.
@@ -73,7 +76,7 @@ Do not commit until `/wis-gate` passes with zero findings.
 When you want to plan new pages or improve existing ones:
 
 1. Optional: export a CSV from Google Search Console (`sample-gsc.csv`).
-2. Run `/wis-topics` in Claude Code (or `npx wis topics --gsc ./Queries.csv`).
+2. Run `/wis-topics` in Claude Code (or `npx --no-install wis topics --gsc ./Queries.csv`).
 
 WIS ranks striking-distance queries, low-CTR pages, uncovered search terms, and missing evergreen clusters (FAQ, pricing/comparison, case studies), and tracks seen ideas in `.wis/topics-ledger.json` so you never repeat work.
 
@@ -89,4 +92,4 @@ WIS fetches each route plus `/robots.txt` and `/llms.txt`, checks HTTP 200, meta
 
 ## 7. Generate a Shareable Dashboard
 
-Run `/wis-dashboard` (or `npx wis dashboard`) to generate `wis-dashboard.html`. Open it in any browser to review scores, open findings, topic priorities, connector modes, and verified receipts on one page.
+Run `/wis-dashboard` (or `npx --no-install wis dashboard`) to generate `wis-dashboard.html`. Open it in any browser to review scores, open findings, topic priorities, connector modes, and verified receipts on one page.
