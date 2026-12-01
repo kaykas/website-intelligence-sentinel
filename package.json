@@ -1,9 +1,17 @@
 {
   "name": "wis-oss",
   "version": "0.1.0",
-  "description": "Website Improvement System (WIS): open-source protocols, CLI, and MCP server for SEO, AEO/GEO, topic discovery, anti-AI quality gates, and post-deploy verification.",
+  "description": "Website Intelligence Sentinel (WIS): open-source protocols, CLI, and MCP server for SEO, AEO/GEO, topic discovery, anti-AI quality gates, and post-deploy verification.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaykas/website-intelligence-sentinel.git"
+  },
+  "homepage": "https://github.com/kaykas/website-intelligence-sentinel#readme",
+  "bugs": {
+    "url": "https://github.com/kaykas/website-intelligence-sentinel/issues"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
@@ -26,6 +34,7 @@
     "LICENSE"
   ],
   "scripts": {
+    "prepare": "npm run build",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
@@ -40,9 +49,8 @@
     "llms-txt",
     "mcp",
     "claude-code",
-    "website-optimization",
-    "quality-gate",
-    "cli"
+    "website-audit",
+    "quality-gates"
   ],
   "devDependencies": {
     "@types/node": "^22.10.0",

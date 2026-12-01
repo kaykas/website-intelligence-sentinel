@@ -111,14 +111,55 @@ export function readReceipts(ledgerPath: string): LaneResultV1[] {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
-      const parsed = JSON.parse(trimmed) as Partial<LaneResultV1>;
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        continue;
+      }
+      const rec = parsed as Record<string, unknown>;
       if (
-        parsed.schemaVersion === 1 &&
-        parsed.type === 'wis.lane.result.v1' &&
-        typeof parsed.state === 'string' &&
-        isValidLaneState(parsed.state)
+        rec.schemaVersion === 1 &&
+        rec.type === 'wis.lane.result.v1' &&
+        typeof rec.state === 'string' &&
+        isValidLaneState(rec.state) &&
+        typeof rec.runId === 'string' &&
+        rec.runId.trim().length > 0 &&
+        typeof rec.laneId === 'string' &&
+        rec.laneId.trim().length > 0 &&
+        typeof rec.summary === 'string' &&
+        typeof rec.createdAt === 'string' &&
+        rec.createdAt.trim().length > 0
       ) {
-        receipts.push(parsed as LaneResultV1);
+        const evidence =
+          rec.evidence && typeof rec.evidence === 'object' && !Array.isArray(rec.evidence)
+            ? (rec.evidence as Record<string, unknown>)
+            : {};
+        const normalized: LaneResultV1 = {
+          schemaVersion: 1,
+          type: 'wis.lane.result.v1',
+          runId: String(rec.runId),
+          laneId: String(rec.laneId),
+          siteUrl: typeof rec.siteUrl === 'string' ? rec.siteUrl : '',
+          state: rec.state,
+          summary: String(rec.summary),
+          evidence,
+          createdAt: String(rec.createdAt),
+        };
+        if (typeof rec.score === 'number' && Number.isFinite(rec.score)) {
+          normalized.score = rec.score;
+        }
+        if (typeof rec.findingsCount === 'number' && Number.isFinite(rec.findingsCount)) {
+          normalized.findingsCount = rec.findingsCount;
+        }
+        if (Array.isArray(rec.allowedPaths) && rec.allowedPaths.every((p) => typeof p === 'string')) {
+          normalized.allowedPaths = rec.allowedPaths as string[];
+        }
+        if (Array.isArray(rec.editedPaths) && rec.editedPaths.every((p) => typeof p === 'string')) {
+          normalized.editedPaths = rec.editedPaths as string[];
+        }
+        if (typeof rec.failureReason === 'string') {
+          normalized.failureReason = rec.failureReason;
+        }
+        receipts.push(normalized);
       }
     } catch {
       // Skip corrupted lines rather than crashing dashboard readers

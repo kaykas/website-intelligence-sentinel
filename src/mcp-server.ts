@@ -1,14 +1,14 @@
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import { loadConfig } from './config.js';
+import { isPathInsideRoot, loadConfig } from './config.js';
 import { createConnectors } from './connectors/index.js';
 import { getLedgerPath, readReceipts } from './contracts.js';
 import { auditAeoSubstrate } from './protocols/aeo-geo.js';
 import { writeDashboardHtml } from './protocols/dashboard.js';
-import { runQualityGates } from './protocols/quality-gates.js';
+import { getDefaultGateTargets, runQualityGates } from './protocols/quality-gates.js';
 import { runSeoAudit } from './protocols/seo-audit.js';
 import { discoverTopicOpportunities } from './protocols/topics.js';
-import { verifyLiveSite } from './protocols/verify.js';
+import { validateVerifyTargetUrl, verifyLiveSite } from './protocols/verify.js';
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -34,6 +34,27 @@ export interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
+const ACCESS_DENIED_MESSAGE = 'Access denied: path must remain inside the project root.';
+
+function accessDeniedResult(): { content: Array<{ type: 'text'; text: string }>; isError: true } {
+  return {
+    isError: true,
+    content: [{ type: 'text', text: ACCESS_DENIED_MESSAGE }],
+  };
+}
+
+function resolveContainedPath(mcpRoot: string, baseDir: string, rawPath: string): string | null {
+  const resolved = path.resolve(baseDir, rawPath);
+  const rel = path.relative(mcpRoot, resolved);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    return null;
+  }
+  if (!isPathInsideRoot(mcpRoot, resolved)) {
+    return null;
+  }
+  return resolved;
+}
+
 export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'wis_audit',
@@ -42,7 +63,10 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        dir: { type: 'string', description: 'Path to site repository root (defaults to server cwd).' },
+        dir: {
+          type: 'string',
+          description: 'Path to site repository root (must remain inside server root).',
+        },
       },
     },
   },
@@ -54,7 +78,10 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         dir: { type: 'string', description: 'Path to site repository root.' },
-        gscCsvPath: { type: 'string', description: 'Optional path to Google Search Console CSV export.' },
+        gscCsvPath: {
+          type: 'string',
+          description: 'Optional path to Google Search Console CSV export inside the project root.',
+        },
         limit: { type: 'number', description: 'Maximum number of opportunities to return.' },
       },
     },
@@ -62,7 +89,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'wis_gate',
     description:
-      'Run fail-closed anti-AI copy gate (34+ writing tells) and anti-AI design-tells gate (18 deterministic UI/CSS/a11y checks).',
+      'Run fail-closed anti-AI copy gate (34+ writing tells) and anti-AI design-tells gate (20 deterministic UI/CSS/a11y checks).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -70,11 +97,15 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         paths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Files or directories to check (defaults to dir).',
+          description: 'Files or directories to check inside the project root (defaults to dir).',
         },
         copyOnly: { type: 'boolean', description: 'Run only anti-AI copy checks.' },
         designOnly: { type: 'boolean', description: 'Run only anti-AI design-tells checks.' },
-        fix: { type: 'boolean', description: 'Automatically scrub deterministic copy tells in place.' },
+        fix: {
+          type: 'boolean',
+          description:
+            'Automatically scrub deterministic copy tells in plain prose within .md, .mdx, and .txt files only (never modifies code or markup files).',
+        },
       },
     },
   },
@@ -111,13 +142,19 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'wis_dashboard',
     description:
-      'Generate a self-contained, zero-slop static HTML WIS dashboard (wis-dashboard.html) aggregating SEO, AEO, topics, quality gates, and receipts.',
+      'Generate a self-contained, zero-slop static HTML Website Intelligence Sentinel dashboard (wis-dashboard.html) aggregating SEO, AEO, topics, quality gates, and receipts.',
     inputSchema: {
       type: 'object',
       properties: {
         dir: { type: 'string', description: 'Path to site repository root.' },
-        outPath: { type: 'string', description: 'Output HTML file path (defaults to <dir>/wis-dashboard.html).' },
-        gscCsvPath: { type: 'string', description: 'Optional GSC CSV export for topic signals.' },
+        outPath: {
+          type: 'string',
+          description: 'Output HTML file path inside the project root (defaults to <dir>/wis-dashboard.html).',
+        },
+        gscCsvPath: {
+          type: 'string',
+          description: 'Optional GSC CSV export inside the project root for topic signals.',
+        },
       },
     },
   },
@@ -133,9 +170,14 @@ export async function handleMcpToolCall(
   args: Record<string, unknown>,
   options: McpHandlerOptions = {}
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
-  const baseDir = path.resolve(
-    typeof args.dir === 'string' && args.dir.trim() ? args.dir : options.defaultDir ?? process.cwd()
-  );
+  const mcpRoot = path.resolve(options.defaultDir ?? process.cwd());
+
+  const requestedDir =
+    typeof args.dir === 'string' && args.dir.trim() ? args.dir.trim() : undefined;
+  const baseDir = requestedDir ? resolveContainedPath(mcpRoot, mcpRoot, requestedDir) : mcpRoot;
+  if (!baseDir) {
+    return accessDeniedResult();
+  }
 
   switch (name) {
     case 'wis_audit': {
@@ -148,12 +190,17 @@ export async function handleMcpToolCall(
     }
 
     case 'wis_topics': {
+      let csvPath: string | undefined;
+      if (typeof args.gscCsvPath === 'string' && args.gscCsvPath.trim()) {
+        const containedCsv = resolveContainedPath(mcpRoot, baseDir, args.gscCsvPath.trim());
+        if (!containedCsv) {
+          return accessDeniedResult();
+        }
+        csvPath = containedCsv;
+      }
+
       const { config, rootDir } = loadConfig(baseDir);
       const connectors = createConnectors(config);
-      const csvPath =
-        typeof args.gscCsvPath === 'string' && args.gscCsvPath.trim()
-          ? path.resolve(baseDir, args.gscCsvPath)
-          : undefined;
       const queries = await connectors.searchConsole.fetchQueries({
         siteUrl: config.siteUrl,
         csvPath,
@@ -168,11 +215,21 @@ export async function handleMcpToolCall(
     }
 
     case 'wis_gate': {
+      let rawPaths: string[];
+      if (Array.isArray(args.paths) && args.paths.length > 0) {
+        rawPaths = [];
+        for (const p of args.paths) {
+          const contained = resolveContainedPath(mcpRoot, baseDir, String(p));
+          if (!contained) {
+            return accessDeniedResult();
+          }
+          rawPaths.push(contained);
+        }
+      } else {
+        rawPaths = getDefaultGateTargets(baseDir);
+      }
+
       const { config } = loadConfig(baseDir);
-      const rawPaths =
-        Array.isArray(args.paths) && args.paths.length > 0
-          ? args.paths.map((p) => path.resolve(baseDir, String(p)))
-          : [baseDir];
       const report = runQualityGates(rawPaths, {
         copy: args.designOnly === true ? false : config.qualityGates.copyEnabled,
         design: args.copyOnly === true ? false : config.qualityGates.designEnabled,
@@ -203,6 +260,15 @@ export async function handleMcpToolCall(
           isError: true,
         };
       }
+      try {
+        validateVerifyTargetUrl(url);
+      } catch (err) {
+        return {
+          content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+          isError: true,
+        };
+      }
+
       const { config, rootDir } = loadConfig(baseDir);
       const routes = Array.isArray(args.routes)
         ? args.routes.map((r) => String(r))
@@ -221,12 +287,28 @@ export async function handleMcpToolCall(
     }
 
     case 'wis_dashboard': {
+      let csvPath: string | undefined;
+      if (typeof args.gscCsvPath === 'string' && args.gscCsvPath.trim()) {
+        const containedCsv = resolveContainedPath(mcpRoot, baseDir, args.gscCsvPath.trim());
+        if (!containedCsv) {
+          return accessDeniedResult();
+        }
+        csvPath = containedCsv;
+      }
+
+      let outPath: string;
+      if (typeof args.outPath === 'string' && args.outPath.trim()) {
+        const containedOut = resolveContainedPath(mcpRoot, baseDir, args.outPath.trim());
+        if (!containedOut) {
+          return accessDeniedResult();
+        }
+        outPath = containedOut;
+      } else {
+        outPath = path.join(baseDir, 'wis-dashboard.html');
+      }
+
       const { config, rootDir } = loadConfig(baseDir);
       const connectors = createConnectors(config);
-      const csvPath =
-        typeof args.gscCsvPath === 'string' && args.gscCsvPath.trim()
-          ? path.resolve(baseDir, args.gscCsvPath)
-          : undefined;
       const seo = runSeoAudit(rootDir, config);
       const aeo = auditAeoSubstrate(rootDir, config, seo.pages);
       const queries = await connectors.searchConsole.fetchQueries({
@@ -237,10 +319,7 @@ export async function handleMcpToolCall(
         queries,
         precomputedPages: seo.pages,
       });
-      const gateTargets = config.contentDirs
-        .map((d) => path.join(rootDir, d))
-        .concat(path.join(rootDir, config.publicDir));
-      const gates = runQualityGates(gateTargets, {
+      const gates = runQualityGates(getDefaultGateTargets(rootDir), {
         copy: config.qualityGates.copyEnabled,
         design: config.qualityGates.designEnabled,
         maxUppercaseRules: config.qualityGates.maxUppercaseRules,
@@ -248,10 +327,6 @@ export async function handleMcpToolCall(
         baseDir: rootDir,
       });
       const receipts = readReceipts(getLedgerPath(rootDir, config.stateDir));
-      const outPath =
-        typeof args.outPath === 'string' && args.outPath.trim()
-          ? path.resolve(baseDir, args.outPath)
-          : path.join(rootDir, 'wis-dashboard.html');
 
       const writtenPath = writeDashboardHtml(outPath, {
         config,
@@ -361,7 +436,7 @@ export async function handleJsonRpcMessage(
   } catch (err) {
     const code =
       typeof (err as { code?: unknown })?.code === 'number'
-        ? ((err as { code: number }).code)
+        ? (err as { code: number }).code
         : -32603;
     return {
       jsonrpc: '2.0',

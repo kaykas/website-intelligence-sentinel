@@ -1,26 +1,27 @@
 # Building and Optimizing a Website with Claude Code + WIS
 
-This guide walks through using WIS alongside Claude Code while designing and building a website. No paid SEO tools or external API keys are required.
+This guide walks through using Website Intelligence Sentinel (WIS) alongside Claude Code while designing and building a website. No paid SEO tools or external API keys are required.
 
 ## 1. Install the Claude Code Kit in Your Site Repo
 
-Inside your website repository, install `wis-oss` locally first (this avoids colliding with the unrelated `wis` package on npm) and run `init`:
+Inside your website repository, install `wis-oss` directly from GitHub (this avoids colliding with the unrelated `wis` package on npm) and run `init`:
 
 ```bash
-npm install -D wis-oss
+npm install -D github:kaykas/website-intelligence-sentinel
 npx --no-install wis init --name "Acme Studio" --url "https://example.com" --claude
 ```
 
-If you are installing from a local checkout before npm publish, run `npm install -D /path/to/wis-oss` first.
+If you are installing from a local checkout, run `npm install -D /path/to/wis-oss` first.
 
-Check that these files were created:
+Check that these files were created or updated:
 
 - `wis.config.json`: tells WIS where your source pages (`contentDirs`) and static assets (`publicDir`) live.
-- `CLAUDE.md`: instructs Claude Code to run audits, obey quality gates, and verify live URLs honestly.
+- `.gitignore`: ignores `.wis/` and `wis-dashboard.html` automatically.
+- `CLAUDE.md`: instructs Claude Code to run audits, obey quality gates, and verify live URLs honestly (if `CLAUDE.md` already exists, WIS appends a `# Website Intelligence Sentinel (WIS)` section without overwriting your existing notes).
 - `.claude/commands/wis-*.md`: slash commands available directly in Claude Code.
 - `.mcp.json`: connects Claude Code to the `wis mcp` stdio server.
 
-If your pages live in a specific folder such as `app/` or `pages/`, update `contentDirs` in `wis.config.json`.
+If your pages live in a specific folder such as `app/`, `src/app/`, `pages/`, or `src/pages/`, update `contentDirs` in `wis.config.json` as needed.
 
 ## 2. Run Your First Baseline Audit
 
@@ -66,7 +67,7 @@ After Claude drafts a new landing page, blog post, or React component, run:
 
 WIS checks both prose and markup deterministically:
 
-- **Copy gate**: flags 34+ AI writing tells, filler openers, and em-dash punctuation. Run `npx --no-install wis gate --fix` to scrub deterministic copy tells automatically, then polish the wording by hand.
+- **Copy gate**: flags 34+ AI writing tells, filler openers, and em-dash punctuation. Run `npx --no-install wis gate --fix` to scrub deterministic copy tells in plain prose inside Markdown and text files (`.md`, `.mdx`, `.txt` only; `--fix` never modifies `.tsx`, `.jsx`, `.html`, `.css`, or code blocks, YAML frontmatter, URLs, or HTML tag attributes), then polish the wording by hand.
 - **Design-tells gate**: catches stacked uppercase eyebrow kickers, mechanical `STEP 01` badges, thick left-border accent rails, mid-headline color spans, unearned blur glassmorphism, generic indigo/violet gradients, pulsing status dots, `transition: all`, missing `focus-visible` outlines, clickable `<div>` elements, and inert `href="#"` links.
 
 Do not commit until `/wis-gate` passes with zero findings.

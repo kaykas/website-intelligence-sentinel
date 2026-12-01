@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WisConfig } from '../config.js';
+import { isPathInsideRoot } from '../config.js';
 import { runSeoAudit, type PageSeoInventory } from './seo-audit.js';
 
 export interface AeoFinding {
@@ -362,7 +363,11 @@ export function initAeoSubstrate(
   options: { publicDirOverride?: string; force?: boolean; dryRun?: boolean } = {}
 ): AeoInitResult {
   const resolvedRoot = path.resolve(rootDir);
-  const publicDir = path.resolve(resolvedRoot, options.publicDirOverride ?? config.publicDir);
+  const targetPublicRel = options.publicDirOverride ?? config.publicDir;
+  if (!isPathInsideRoot(resolvedRoot, targetPublicRel)) {
+    throw new Error('publicDir must resolve inside the project root directory.');
+  }
+  const publicDir = path.resolve(resolvedRoot, targetPublicRel);
   const seo = runSeoAudit(resolvedRoot, config);
 
   const artifacts: Record<string, string> = {

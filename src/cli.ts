@@ -7,7 +7,7 @@ import { appendReceipt, createLaneResult, getLedgerPath, readReceipts } from './
 import { startMcpStdioServer } from './mcp-server.js';
 import { auditAeoSubstrate, initAeoSubstrate } from './protocols/aeo-geo.js';
 import { writeDashboardHtml } from './protocols/dashboard.js';
-import { runQualityGates } from './protocols/quality-gates.js';
+import { getDefaultGateTargets, runQualityGates } from './protocols/quality-gates.js';
 import { runSeoAudit } from './protocols/seo-audit.js';
 import { discoverTopicOpportunities } from './protocols/topics.js';
 import { verifyLiveSite } from './protocols/verify.js';
@@ -71,7 +71,7 @@ function getStringFlag(flags: Record<string, string | boolean>, key: string): st
 }
 
 function printHelp(): void {
-  console.log(`WIS (Website Improvement System) CLI v0.1.0
+  console.log(`WIS (Website Intelligence Sentinel) CLI v0.1.0
 
 Usage:
   wis <command> [options]
@@ -96,19 +96,77 @@ Common options:
 `);
 }
 
-function copyClaudeKit(targetDir: string, force: boolean): string[] {
+function ensureGitignoreEntries(
+  targetDir: string,
+  entries: string[]
+): 'created' | 'updated' | 'unchanged' {
+  const gitignorePath = path.join(targetDir, '.gitignore');
+  if (!fs.existsSync(gitignorePath)) {
+    fs.writeFileSync(
+      gitignorePath,
+      `# WIS local state and generated dashboard\n${entries.join('\n')}\n`,
+      'utf8'
+    );
+    return 'created';
+  }
+
+  const existing = fs.readFileSync(gitignorePath, 'utf8');
+  const existingLines = new Set(existing.split(/\r?\n/).map((line) => line.trim()));
+  const missing = entries.filter((entry) => {
+    const bare = entry.replace(/\/$/, '');
+    return (
+      !existingLines.has(entry) &&
+      !existingLines.has(bare) &&
+      !existingLines.has(`/${entry}`) &&
+      !existingLines.has(`/${bare}`)
+    );
+  });
+
+  if (missing.length === 0) {
+    return 'unchanged';
+  }
+
+  const sep = existing.length === 0 || existing.endsWith('\n') ? '' : '\n';
+  const suffix = `${sep}\n# WIS local state and generated dashboard\n${missing.join('\n')}\n`;
+  fs.writeFileSync(gitignorePath, `${existing}${suffix}`, 'utf8');
+  return 'updated';
+}
+
+function copyClaudeKit(targetDir: string, force: boolean): { created: string[]; updated: string[] } {
   const kitRoot = path.join(PACKAGE_ROOT, 'claude-kit');
-  const installed: string[] = [];
+  const created: string[] = [];
+  const updated: string[] = [];
 
   if (!fs.existsSync(kitRoot)) {
-    return installed;
+    return { created, updated };
   }
 
   const claudeMdSrc = path.join(kitRoot, 'CLAUDE.md');
   const claudeMdDest = path.join(targetDir, 'CLAUDE.md');
-  if (fs.existsSync(claudeMdSrc) && (!fs.existsSync(claudeMdDest) || force)) {
-    fs.copyFileSync(claudeMdSrc, claudeMdDest);
-    installed.push('CLAUDE.md');
+  if (fs.existsSync(claudeMdSrc)) {
+    const kitContent = fs
+      .readFileSync(claudeMdSrc, 'utf8')
+      .replace(/^#\s+Website Improvement System \(WIS\) Project Instructions/m, '# Website Intelligence Sentinel (WIS)')
+      .replace(/Website Improvement System/g, 'Website Intelligence Sentinel')
+      .trim();
+    if (!fs.existsSync(claudeMdDest) || force) {
+      fs.writeFileSync(claudeMdDest, `${kitContent}\n`, 'utf8');
+      created.push('CLAUDE.md');
+    } else {
+      const existing = fs.readFileSync(claudeMdDest, 'utf8');
+      if (!/#\s+Website (?:Intelligence Sentinel|Improvement System) \(WIS\)/i.test(existing)) {
+        const sep =
+          existing.length === 0
+            ? ''
+            : existing.endsWith('\n\n')
+              ? ''
+              : existing.endsWith('\n')
+                ? '\n'
+                : '\n\n';
+        fs.writeFileSync(claudeMdDest, `${existing}${sep}${kitContent}\n`, 'utf8');
+        updated.push('CLAUDE.md (appended WIS section)');
+      }
+    }
   }
 
   const commandsSrcDir = path.join(kitRoot, '.claude', 'commands');
@@ -121,7 +179,7 @@ function copyClaudeKit(targetDir: string, force: boolean): string[] {
       const dest = path.join(commandsDestDir, file);
       if (!fs.existsSync(dest) || force) {
         fs.copyFileSync(src, dest);
-        installed.push(path.join('.claude', 'commands', file));
+        created.push(path.join('.claude', 'commands', file));
       }
     }
   }
@@ -137,10 +195,10 @@ function copyClaudeKit(targetDir: string, force: boolean): string[] {
       },
     };
     fs.writeFileSync(mcpJsonDest, `${JSON.stringify(mcpSnippet, null, 2)}\n`, 'utf8');
-    installed.push('.mcp.json');
+    created.push('.mcp.json');
   }
 
-  return installed;
+  return { created, updated };
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -166,6 +224,7 @@ export async function main(argv: string[]): Promise<number> {
         const force = flags.force === true;
         const configPath = path.join(targetDir, 'wis.config.json');
         const created: string[] = [];
+        const updated: string[] = [];
 
         fs.mkdirSync(targetDir, { recursive: true });
         if (!fs.existsSync(configPath) || force) {
@@ -180,21 +239,31 @@ export async function main(argv: string[]): Promise<number> {
         const stateDir = path.join(targetDir, '.wis');
         fs.mkdirSync(stateDir, { recursive: true });
 
-        let claudeFiles: string[] = [];
+        const gitignoreStatus = ensureGitignoreEntries(targetDir, ['.wis/', 'wis-dashboard.html']);
+        if (gitignoreStatus === 'created') {
+          created.push('.gitignore');
+        } else if (gitignoreStatus === 'updated') {
+          updated.push('.gitignore (added .wis/ and wis-dashboard.html)');
+        }
+
         if (flags.claude === true) {
-          claudeFiles = copyClaudeKit(targetDir, force);
-          created.push(...claudeFiles);
+          const claudeKitResult = copyClaudeKit(targetDir, force);
+          created.push(...claudeKitResult.created);
+          updated.push(...claudeKitResult.updated);
         }
 
         if (asJson) {
-          console.log(JSON.stringify({ ok: true, dir: targetDir, created }, null, 2));
+          console.log(JSON.stringify({ ok: true, dir: targetDir, created, updated }, null, 2));
         } else {
           console.log(`Initialized WIS in ${targetDir}`);
-          if (created.length === 0) {
+          if (created.length === 0 && updated.length === 0) {
             console.log('  All starter files already exist (use --force to overwrite).');
           } else {
             for (const f of created) {
               console.log(`  + ${f}`);
+            }
+            for (const u of updated) {
+              console.log(`  ~ ${u}`);
             }
           }
           if (flags.claude !== true) {
@@ -307,7 +376,7 @@ export async function main(argv: string[]): Promise<number> {
         const targets =
           targetArgs.length > 0
             ? targetArgs.map((p) => path.resolve(p))
-            : [rootDir];
+            : getDefaultGateTargets(rootDir);
 
         const copyEnabled = flags['design-only'] === true ? false : config.qualityGates.copyEnabled;
         const designEnabled = flags['copy-only'] === true ? false : config.qualityGates.designEnabled;
@@ -432,10 +501,7 @@ export async function main(argv: string[]): Promise<number> {
           queries,
           precomputedPages: seo.pages,
         });
-        const gateTargets = config.contentDirs
-          .map((d) => path.join(rootDir, d))
-          .concat(path.join(rootDir, config.publicDir));
-        const gates = runQualityGates(gateTargets, {
+        const gates = runQualityGates(getDefaultGateTargets(rootDir), {
           copy: config.qualityGates.copyEnabled,
           design: config.qualityGates.designEnabled,
           maxUppercaseRules: config.qualityGates.maxUppercaseRules,

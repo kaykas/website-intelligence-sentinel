@@ -40,81 +40,238 @@ export interface SeoAuditReport {
   recommendations: string[];
 }
 
-const PAGE_EXTENSIONS = new Set(['.html', '.htm', '.jsx', '.tsx', '.mdx', '.md']);
+const MAX_SCAN_FILE_BYTES = 512 * 1024;
+const MAX_AVG_LINE_LENGTH = 4000;
 
-function shouldIgnore(name: string, ignorePaths: string[]): boolean {
+const PAGE_EXTENSIONS = new Set(['.html', '.htm', '.jsx', '.tsx', '.mdx', '.md', '.astro']);
+const APP_ROUTER_PAGE_EXTENSIONS = new Set(['.tsx', '.jsx', '.mdx']);
+const PAGES_ROUTER_EXTENSIONS = new Set(['.tsx', '.jsx', '.mdx', '.astro', '.html', '.htm']);
+const HTML_EXTENSIONS = new Set(['.html', '.htm']);
+
+const NON_PAGE_DIRS = new Set(['components', 'lib', 'utils', 'hooks', 'layouts', 'styles']);
+const PAGES_ROUTER_EXCLUDED_BASES = new Set(['_app', '_document', '_error', '404', '500']);
+
+function shouldIgnoreDirName(name: string, ignorePaths: string[]): boolean {
   return ignorePaths.includes(name) || name.startsWith('.');
 }
 
-function walkFiles(dir: string, ignorePaths: string[], out: string[] = []): string[] {
-  if (!fs.existsSync(dir)) return out;
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
+function isMinifiedText(text: string): boolean {
+  if (text.length <= MAX_AVG_LINE_LENGTH) return false;
+  const lineCount = (text.match(/\n/g)?.length ?? 0) + 1;
+  return text.length / lineCount > MAX_AVG_LINE_LENGTH;
+}
+
+interface WalkState {
+  ignorePaths: string[];
+  seenRealDirs: Set<string>;
+  seenRealFiles: Set<string>;
+  collected: string[];
+}
+
+function safeRealpathAndStat(targetPath: string): { real: string; stat: fs.Stats } | null {
+  try {
+    const lstat = fs.lstatSync(targetPath);
+    const real = lstat.isSymbolicLink() ? fs.realpathSync(targetPath) : fs.realpathSync(targetPath);
+    const stat = lstat.isSymbolicLink() ? fs.statSync(real) : lstat;
+    return { real, stat };
+  } catch {
+    return null;
+  }
+}
+
+function walkDirectorySafe(
+  dir: string,
+  state: WalkState,
+  onFile: (absFile: string, stat: fs.Stats) => void,
+  skipDirNames: Set<string> = new Set()
+): void {
+  const dirInfo = safeRealpathAndStat(dir);
+  if (!dirInfo || !dirInfo.stat.isDirectory()) return;
+  if (state.seenRealDirs.has(dirInfo.real)) return;
+  state.seenRealDirs.add(dirInfo.real);
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
   for (const entry of entries) {
-    if (shouldIgnore(entry.name, ignorePaths)) continue;
+    if (shouldIgnoreDirName(entry.name, state.ignorePaths)) continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      walkFiles(full, ignorePaths, out);
-    } else if (entry.isFile() && PAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
-      out.push(full);
+    const info = safeRealpathAndStat(full);
+    if (!info) continue;
+
+    if (info.stat.isDirectory()) {
+      if (skipDirNames.has(entry.name)) continue;
+      walkDirectorySafe(full, state, onFile, skipDirNames);
+    } else if (info.stat.isFile()) {
+      if (info.stat.size > MAX_SCAN_FILE_BYTES) continue;
+      if (state.seenRealFiles.has(info.real)) continue;
+      onFile(full, info.stat);
     }
   }
-  return out;
+}
+
+function isFrameworkPageFile(relPosix: string, ext: string): boolean {
+  const segments = relPosix.split('/');
+  const filename = segments[segments.length - 1] ?? '';
+  const baseName = filename.slice(0, filename.length - ext.length);
+
+  // Next.js App Router: app/**/page.{tsx,jsx,mdx} or src/app/**/page.{tsx,jsx,mdx}
+  const inAppRouter =
+    segments[0] === 'app' || (segments[0] === 'src' && segments[1] === 'app');
+  if (inAppRouter) {
+    if (segments.includes('api') || segments.some((s) => NON_PAGE_DIRS.has(s))) {
+      return false;
+    }
+    return baseName === 'page' && APP_ROUTER_PAGE_EXTENSIONS.has(ext);
+  }
+
+  // Next.js Pages Router & Astro pages: pages/** or src/pages/**
+  const inPagesRouter =
+    segments[0] === 'pages' || (segments[0] === 'src' && segments[1] === 'pages');
+  if (inPagesRouter) {
+    const subSegments = segments[0] === 'src' ? segments.slice(2) : segments.slice(1);
+    if (subSegments[0] === 'api' || subSegments.some((s) => NON_PAGE_DIRS.has(s))) {
+      return false;
+    }
+    if (baseName.startsWith('_') || PAGES_ROUTER_EXCLUDED_BASES.has(baseName)) {
+      return false;
+    }
+    return PAGES_ROUTER_EXTENSIONS.has(ext);
+  }
+
+  // Skip non-page helper directories anywhere under src/
+  if (segments.some((s) => NON_PAGE_DIRS.has(s))) {
+    return false;
+  }
+
+  // Skip .astro files outside src/pages or pages
+  if (ext === '.astro') {
+    return false;
+  }
+
+  // Ignore generated WIS dashboard artifact
+  if (filename === 'wis-dashboard.html') {
+    return false;
+  }
+
+  return PAGE_EXTENSIONS.has(ext);
 }
 
 export function discoverSitePageFiles(rootDir: string, config: WisConfig): string[] {
-  const ignore = config.qualityGates.ignorePaths;
-  const seen = new Set<string>();
-  const collected: string[] = [];
+  const resolvedRoot = path.resolve(rootDir);
+  const state: WalkState = {
+    ignorePaths: config.qualityGates.ignorePaths,
+    seenRealDirs: new Set<string>(),
+    seenRealFiles: new Set<string>(),
+    collected: [],
+  };
+
+  const hasAppDir =
+    fs.existsSync(path.join(resolvedRoot, 'app')) ||
+    fs.existsSync(path.join(resolvedRoot, 'src', 'app'));
+  const hasPagesDir =
+    fs.existsSync(path.join(resolvedRoot, 'pages')) ||
+    fs.existsSync(path.join(resolvedRoot, 'src', 'pages'));
+
+  const addIfEligible = (absFile: string): void => {
+    const ext = path.extname(absFile).toLowerCase();
+    const relPosix = path.relative(resolvedRoot, absFile).split(path.sep).join('/');
+    if (!isFrameworkPageFile(relPosix, ext)) return;
+
+    // If a repo uses Next.js src/app or Astro/Next src/pages, avoid treating loose helper TSX/JSX in src/ root as pages
+    if ((hasAppDir || hasPagesDir) && relPosix.startsWith('src/')) {
+      const isUnderFrameworkDir =
+        relPosix.startsWith('src/app/') || relPosix.startsWith('src/pages/');
+      if (!isUnderFrameworkDir && (ext === '.tsx' || ext === '.jsx')) {
+        return;
+      }
+    }
+
+    const info = safeRealpathAndStat(absFile);
+    if (!info || state.seenRealFiles.has(info.real)) return;
+    state.seenRealFiles.add(info.real);
+    state.collected.push(absFile);
+  };
 
   for (const dirRel of config.contentDirs) {
-    const abs = path.join(rootDir, dirRel);
-    for (const file of walkFiles(abs, ignore)) {
-      if (!seen.has(file)) {
-        seen.add(file);
-        collected.push(file);
-      }
-    }
+    const abs = path.resolve(resolvedRoot, dirRel);
+    walkDirectorySafe(abs, state, (file) => addIfEligible(file), NON_PAGE_DIRS);
   }
 
-  // Fallback: check top-level HTML files if no contentDirs yielded pages
-  if (collected.length === 0 && fs.existsSync(rootDir)) {
-    for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
-      if (entry.isFile() && ['.html', '.htm'].includes(path.extname(entry.name).toLowerCase())) {
-        const full = path.join(rootDir, entry.name);
-        if (!seen.has(full)) {
-          seen.add(full);
-          collected.push(full);
-        }
-      }
-    }
+  // Fallback: recursively discover HTML files under rootDir if no contentDirs yielded pages
+  if (state.collected.length === 0 && fs.existsSync(resolvedRoot)) {
+    const fallbackState: WalkState = {
+      ignorePaths: config.qualityGates.ignorePaths,
+      seenRealDirs: new Set<string>(),
+      seenRealFiles: state.seenRealFiles,
+      collected: state.collected,
+    };
+    walkDirectorySafe(resolvedRoot, fallbackState, (file) => {
+      const ext = path.extname(file).toLowerCase();
+      if (!HTML_EXTENSIONS.has(ext)) return;
+      if (path.basename(file) === 'wis-dashboard.html') return;
+      const info = safeRealpathAndStat(file);
+      if (!info || fallbackState.seenRealFiles.has(info.real)) return;
+      fallbackState.seenRealFiles.add(info.real);
+      fallbackState.collected.push(file);
+    });
   }
 
-  return collected.sort();
+  return state.collected.sort();
 }
 
 export function inferRouteFromFile(filePath: string, rootDir: string, config: WisConfig): string {
   const rel = path.relative(rootDir, filePath).split(path.sep).join('/');
   let stripped = rel;
-  for (const dir of config.contentDirs) {
-    const prefix = `${dir.replace(/^\/+|\/+$/g, '')}/`;
+
+  // Strip longest matching framework or contentDir prefix first
+  const prefixes = [
+    'src/app/',
+    'src/pages/',
+    'app/',
+    'pages/',
+    ...config.contentDirs
+      .map((d) => d.replace(/^\/+|\/+$/g, ''))
+      .filter((d) => d && d !== '.')
+      .map((d) => `${d}/`),
+  ].sort((a, b) => b.length - a.length);
+
+  for (const prefix of prefixes) {
     if (stripped.startsWith(prefix)) {
       stripped = stripped.slice(prefix.length);
       break;
     }
   }
 
-  stripped = stripped.replace(/\.(html|htm|tsx|jsx|mdx|md)$/i, '');
+  // Strip Next.js route group segments like (marketing)/
+  stripped = stripped.replace(/(^|\/)\([^/]+\)(?=\/|$)/g, '$1').replace(/^\/+/, '');
+  stripped = stripped.replace(/\.(html|htm|tsx|jsx|mdx|md|astro)$/i, '');
   stripped = stripped.replace(/(^|\/)(index|page)$/i, '$1');
   stripped = stripped.replace(/\/+$/, '');
   return stripped ? `/${stripped}` : '/';
 }
 
 function stripTags(raw: string): string {
-  return raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  return raw.replace(/<[^>]{1,300}>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function parseTagAttributes(tagInner: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRe =
+    /\b([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]{0,500})"|'([^']{0,500})'|([^\s"'=<>`]{1,500}))/g;
+  let m: RegExpExecArray | null;
+  while ((m = attrRe.exec(tagInner)) !== null) {
+    attrs[m[1].toLowerCase()] = (m[2] ?? m[3] ?? m[4] ?? '').trim();
+  }
+  return attrs;
 }
 
 function parseFrontmatter(text: string): Record<string, string> {
-  const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const match = text.match(/^---\r?\n([\s\S]{0,16384}?)\r?\n---/);
   if (!match) return {};
   const result: Record<string, string> = {};
   for (const line of match[1].split(/\r?\n/)) {
@@ -127,47 +284,69 @@ function parseFrontmatter(text: string): Record<string, string> {
 }
 
 function extractTitle(text: string, frontmatter: Record<string, string>): string | null {
-  const htmlMatch = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  if (htmlMatch) return stripTags(htmlMatch[1]);
+  const htmlMatch = text.match(/<title[^>]{0,200}>([\s\S]{1,300}?)<\/title>/i);
+  if (htmlMatch) {
+    const raw = stripTags(htmlMatch[1]);
+    if (raw && !/^\{[^}]+\}$/.test(raw)) return raw;
+  }
   if (frontmatter.title) return frontmatter.title;
-  const metaObjMatch = text.match(/\btitle\s*:\s*["'`]([^"'`\n]{3,120})["'`]/);
+
+  // Next.js App Router metadata = { title: { default: '...' } } or { absolute: '...' }
+  const nextTitleObjMatch = text.match(
+    /\btitle\s*:\s*\{[^{}]{0,300}\b(?:default|absolute)\s*:\s*["'`]([^"'`\n]{1,160})["'`]/
+  );
+  if (nextTitleObjMatch) return nextTitleObjMatch[1].trim();
+
+  const metaObjMatch = text.match(/\btitle\s*:\s*["'`]([^"'`\n]{3,160})["'`]/);
   if (metaObjMatch) return metaObjMatch[1].trim();
+
+  const constTitleMatch = text.match(
+    /\bconst\s+(?:pageTitle|title)\s*=\s*["'`]([^"'`\n]{3,160})["'`]/
+  );
+  if (constTitleMatch) return constTitleMatch[1].trim();
+
   return null;
 }
 
 function extractMetaDescription(text: string, frontmatter: Record<string, string>): string | null {
-  const metaTag1 = text.match(
-    /<meta\b[^>]*\bname\s*=\s*["']description["'][^>]*\bcontent\s*=\s*["']([^"']*)["'][^>]*>/i
-  );
-  if (metaTag1) return metaTag1[1].trim();
-  const metaTag2 = text.match(
-    /<meta\b[^>]*\bcontent\s*=\s*["']([^"']*)["'][^>]*\bname\s*=\s*["']description["'][^>]*>/i
-  );
-  if (metaTag2) return metaTag2[1].trim();
+  const metaRe = /<meta\b([^>]{1,500})>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = metaRe.exec(text)) !== null) {
+    const attrs = parseTagAttributes(match[1]);
+    if (attrs.name?.toLowerCase() === 'description' && attrs.content) {
+      const val = attrs.content.trim();
+      if (val && !/^\{[^}]+\}$/.test(val)) return val;
+    }
+  }
   if (frontmatter.description) return frontmatter.description;
   const metaObjMatch = text.match(/\bdescription\s*:\s*["'`]([^"'`\n]{10,260})["'`]/);
   if (metaObjMatch) return metaObjMatch[1].trim();
+  const constDescMatch = text.match(
+    /\bconst\s+(?:pageDescription|description)\s*=\s*["'`]([^"'`\n]{10,260})["'`]/
+  );
+  if (constDescMatch) return constDescMatch[1].trim();
   return null;
 }
 
 function extractCanonical(text: string, frontmatter: Record<string, string>): string | null {
-  const link1 = text.match(
-    /<link\b[^>]*\brel\s*=\s*["']canonical["'][^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/i
-  );
-  if (link1) return link1[1].trim();
-  const link2 = text.match(
-    /<link\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*\brel\s*=\s*["']canonical["'][^>]*>/i
-  );
-  if (link2) return link2[1].trim();
+  const linkRe = /<link\b([^>]{1,500})>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = linkRe.exec(text)) !== null) {
+    const attrs = parseTagAttributes(match[1]);
+    if (attrs.rel?.toLowerCase().split(/\s+/).includes('canonical') && attrs.href) {
+      const val = attrs.href.trim();
+      if (val && !/^\{[^}]+\}$/.test(val)) return val;
+    }
+  }
   if (frontmatter.canonical) return frontmatter.canonical;
-  const altCanonical = text.match(/\bcanonical\s*:\s*["'`]([^"'`\n]+)["'`]/);
+  const altCanonical = text.match(/\bcanonical\s*:\s*["'`]([^"'`\n]{1,300})["'`]/);
   if (altCanonical) return altCanonical[1].trim();
   return null;
 }
 
 function extractHeadings(text: string, ext: string): Array<{ level: number; text: string }> {
   const headings: Array<{ level: number; text: string }> = [];
-  const htmlRe = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
+  const htmlRe = /<h([1-6])\b[^>]{0,200}>([\s\S]{0,500}?)<\/h\1>/gi;
   let match: RegExpExecArray | null;
   while ((match = htmlRe.exec(text)) !== null) {
     const clean = stripTags(match[2]);
@@ -175,7 +354,7 @@ function extractHeadings(text: string, ext: string): Array<{ level: number; text
   }
 
   if (ext === '.md' || ext === '.mdx') {
-    const withoutFrontmatter = text.replace(/^---\r?\n[\s\S]*?\r?\n---/, '');
+    const withoutFrontmatter = text.replace(/^---\r?\n[\s\S]{0,16384}?\r?\n---/, '');
     for (const line of withoutFrontmatter.split(/\r?\n/)) {
       const mdMatch = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
       if (mdMatch) {
@@ -188,11 +367,14 @@ function extractHeadings(text: string, ext: string): Array<{ level: number; text
 
 function extractJsonLdTypes(text: string): string[] {
   const types: string[] = [];
-  const re = /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  const re =
+    /<script\b[^>]{0,200}type\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json'|application\/ld\+json)[^>]{0,200}>([\s\S]{0,100000}?)<\/script>/gi;
   let match: RegExpExecArray | null;
   while ((match = re.exec(text)) !== null) {
     try {
-      const parsed = JSON.parse(match[1].trim()) as Record<string, unknown> | Array<Record<string, unknown>>;
+      const parsed = JSON.parse(match[1].trim()) as
+        | Record<string, unknown>
+        | Array<Record<string, unknown>>;
       const items = Array.isArray(parsed) ? parsed : [parsed];
       for (const item of items) {
         if (typeof item['@type'] === 'string') {
@@ -217,10 +399,11 @@ function extractJsonLdTypes(text: string): string[] {
 
 function extractInternalLinks(text: string): string[] {
   const links: string[] = [];
-  const hrefRe = /<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']/gi;
+  const anchorRe = /<a\b([^>]{1,500})>/gi;
   let match: RegExpExecArray | null;
-  while ((match = hrefRe.exec(text)) !== null) {
-    const href = match[1].trim();
+  while ((match = anchorRe.exec(text)) !== null) {
+    const attrs = parseTagAttributes(match[1]);
+    const href = attrs.href?.trim();
     if (
       !href ||
       href.startsWith('#') ||
@@ -228,7 +411,8 @@ function extractInternalLinks(text: string): string[] {
       href.startsWith('https://') ||
       href.startsWith('mailto:') ||
       href.startsWith('tel:') ||
-      href.startsWith('javascript:')
+      href.startsWith('javascript:') ||
+      href.startsWith('{')
     ) {
       continue;
     }
@@ -314,6 +498,8 @@ export function runSeoAudit(rootDir: string, config: WisConfig): SeoAuditReport 
     const relFile = path.relative(resolvedRoot, file);
     const ext = path.extname(file).toLowerCase();
     const text = fs.readFileSync(file, 'utf8');
+    if (isMinifiedText(text)) continue;
+
     const frontmatter = parseFrontmatter(text);
     const route = fileRoutes.get(file) ?? '/';
 
@@ -452,7 +638,7 @@ export function runSeoAudit(rootDir: string, config: WisConfig): SeoAuditReport 
       severity: 'warning',
       code: 'no_pages_discovered',
       file: '.',
-      message: `No HTML/JSX/TSX/MDX pages found under ${config.contentDirs.join(', ')}.`,
+      message: `No HTML/JSX/TSX/MDX/Astro pages found under ${config.contentDirs.join(', ')}.`,
       action: 'Update contentDirs in wis.config.json to point at your page source folder.',
     });
   }

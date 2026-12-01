@@ -59,9 +59,10 @@ function createMcpClient(args = []) {
   };
 }
 
-test('MCP stdio server handles initialize, tools/list, and all 6 tools/call requests', async () => {
-  const studioDir = path.resolve('examples/studio-site');
+test('MCP stdio server handles initialize, tools/list, and all 6 tools/call requests inside project root', async () => {
+  const studioSrc = path.resolve('examples/studio-site');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wis-mcp-'));
+  fs.cpSync(studioSrc, tmp, { recursive: true });
 
   const server = http.createServer((req, res) => {
     if (req.url === '/robots.txt') {
@@ -84,7 +85,7 @@ test('MCP stdio server handles initialize, tools/list, and all 6 tools/call requ
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
 
-  const client = createMcpClient(['--dir', studioDir]);
+  const client = createMcpClient(['--dir', tmp]);
   try {
     const init = await client.request('initialize', {
       protocolVersion: '2024-11-05',
@@ -110,28 +111,28 @@ test('MCP stdio server handles initialize, tools/list, and all 6 tools/call requ
 
     const auditRes = await client.request('tools/call', {
       name: 'wis_audit',
-      arguments: { dir: studioDir },
+      arguments: { dir: '.' },
     });
     const auditPayload = JSON.parse(auditRes.result.content[0].text);
     assert.equal(auditPayload.seo.score, 100);
 
     const aeoRes = await client.request('tools/call', {
       name: 'wis_aeo_check',
-      arguments: { dir: studioDir },
+      arguments: { dir: '.' },
     });
     const aeoPayload = JSON.parse(aeoRes.result.content[0].text);
     assert.equal(aeoPayload.hasLlmsTxt, true);
 
     const topicsRes = await client.request('tools/call', {
       name: 'wis_topics',
-      arguments: { dir: studioDir, gscCsvPath: 'sample-gsc.csv', limit: 3 },
+      arguments: { dir: '.', gscCsvPath: 'sample-gsc.csv', limit: 3 },
     });
     const topicsPayload = JSON.parse(topicsRes.result.content[0].text);
     assert.equal(topicsPayload.opportunities.length, 3);
 
     const gateRes = await client.request('tools/call', {
       name: 'wis_gate',
-      arguments: { dir: studioDir, paths: ['src', 'public'] },
+      arguments: { dir: '.', paths: ['src', 'public'] },
     });
     const gatePayload = JSON.parse(gateRes.result.content[0].text);
     assert.equal(gatePayload.pass, true);
@@ -142,7 +143,7 @@ test('MCP stdio server handles initialize, tools/list, and all 6 tools/call requ
       arguments: {
         url: `http://127.0.0.1:${port}`,
         routes: ['/'],
-        dir: tmp,
+        dir: '.',
         record: true,
       },
     });
@@ -152,7 +153,7 @@ test('MCP stdio server handles initialize, tools/list, and all 6 tools/call requ
     const dashOut = path.join(tmp, 'mcp-dashboard.html');
     const dashRes = await client.request('tools/call', {
       name: 'wis_dashboard',
-      arguments: { dir: studioDir, outPath: dashOut, gscCsvPath: 'sample-gsc.csv' },
+      arguments: { dir: '.', outPath: 'mcp-dashboard.html', gscCsvPath: 'sample-gsc.csv' },
     });
     const dashPayload = JSON.parse(dashRes.result.content[0].text);
     assert.equal(dashPayload.gatePass, true);
@@ -167,7 +168,106 @@ test('MCP stdio server handles initialize, tools/list, and all 6 tools/call requ
     await client.close();
     server.close();
     fs.rmSync(tmp, { recursive: true, force: true });
-    // Clean up any topics ledger created in studioDir/.wis during test
-    fs.rmSync(path.join(studioDir, '.wis'), { recursive: true, force: true });
+  }
+});
+
+test('MCP server rejects path escapes for dir, paths, outPath, and gscCsvPath', async () => {
+  const studioSrc = path.resolve('examples/studio-site');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wis-mcp-escape-'));
+  const outsideFile = path.join(os.tmpdir(), `wis-outside-${Date.now()}.txt`);
+  fs.cpSync(studioSrc, tmp, { recursive: true });
+  fs.writeFileSync(outsideFile, 'SECRET_OUTSIDE_CONTENT\n', 'utf8');
+
+  const client = createMcpClient(['--dir', tmp]);
+  try {
+    await client.request('initialize', {
+      protocolVersion: '2024-11-05',
+      clientInfo: { name: 'escape-test', version: '0.1.0' },
+      capabilities: {},
+    });
+
+    // 1. dir escape via relative traversal and absolute path
+    const dirEscapeRel = await client.request('tools/call', {
+      name: 'wis_audit',
+      arguments: { dir: '..' },
+    });
+    assert.equal(dirEscapeRel.result.isError, true);
+    assert.equal(
+      dirEscapeRel.result.content[0].text,
+      'Access denied: path must remain inside the project root.'
+    );
+
+    const dirEscapeAbs = await client.request('tools/call', {
+      name: 'wis_aeo_check',
+      arguments: { dir: os.tmpdir() },
+    });
+    assert.equal(dirEscapeAbs.result.isError, true);
+    assert.equal(
+      dirEscapeAbs.result.content[0].text,
+      'Access denied: path must remain inside the project root.'
+    );
+
+    // 2. paths escape in wis_gate
+    const pathsEscape = await client.request('tools/call', {
+      name: 'wis_gate',
+      arguments: { paths: ['src', '../outside.md'] },
+    });
+    assert.equal(pathsEscape.result.isError, true);
+    assert.equal(
+      pathsEscape.result.content[0].text,
+      'Access denied: path must remain inside the project root.'
+    );
+
+    // 3. outPath escape in wis_dashboard
+    const outPathEscape = await client.request('tools/call', {
+      name: 'wis_dashboard',
+      arguments: { outPath: '../escaped-dashboard.html' },
+    });
+    assert.equal(outPathEscape.result.isError, true);
+    assert.equal(
+      outPathEscape.result.content[0].text,
+      'Access denied: path must remain inside the project root.'
+    );
+
+    // 4. gscCsvPath escape in wis_topics and wis_dashboard
+    const gscEscapeTopics = await client.request('tools/call', {
+      name: 'wis_topics',
+      arguments: { gscCsvPath: outsideFile },
+    });
+    assert.equal(gscEscapeTopics.result.isError, true);
+    assert.equal(
+      gscEscapeTopics.result.content[0].text,
+      'Access denied: path must remain inside the project root.'
+    );
+    assert.equal(gscEscapeTopics.result.content[0].text.includes('SECRET_OUTSIDE_CONTENT'), false);
+
+    const gscEscapeDash = await client.request('tools/call', {
+      name: 'wis_dashboard',
+      arguments: { gscCsvPath: '../../etc/passwd' },
+    });
+    assert.equal(gscEscapeDash.result.isError, true);
+    assert.equal(
+      gscEscapeDash.result.content[0].text,
+      'Access denied: path must remain inside the project root.'
+    );
+
+    // 5. wis_verify blocks cloud metadata IPs and non-http schemes
+    const ssrfMeta = await client.request('tools/call', {
+      name: 'wis_verify',
+      arguments: { url: 'http://169.254.169.254/latest/meta-data/' },
+    });
+    assert.equal(ssrfMeta.result.isError, true);
+    assert.match(ssrfMeta.result.content[0].text, /metadata|link-local/i);
+
+    const fileScheme = await client.request('tools/call', {
+      name: 'wis_verify',
+      arguments: { url: 'file:///etc/passwd' },
+    });
+    assert.equal(fileScheme.result.isError, true);
+    assert.match(fileScheme.result.content[0].text, /http:|https:/i);
+  } finally {
+    await client.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outsideFile, { force: true });
   }
 });

@@ -19,13 +19,19 @@ export interface DashboardData {
   generatedAt: string;
 }
 
-function escapeHtml(input: string): string {
-  return input
+function escapeHtml(input: unknown): string {
+  const str = input === null || input === undefined ? '' : String(input);
+  return str
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function formatTimestamp(input: unknown): string {
+  const str = input === null || input === undefined ? '' : String(input);
+  return str.slice(0, 19).replace('T', ' ');
 }
 
 function scoreTone(score: number): string {
@@ -34,9 +40,10 @@ function scoreTone(score: number): string {
   return 'tone-bad';
 }
 
-function stateTone(state: string): string {
-  if (state === 'CLOSED_VERIFIED') return 'tone-good';
-  if (state === 'BLOCKED' || state === 'REVERTED') return 'tone-bad';
+function stateTone(state: unknown): string {
+  const s = String(state ?? '');
+  if (s === 'CLOSED_VERIFIED') return 'tone-good';
+  if (s === 'BLOCKED' || s === 'REVERTED') return 'tone-bad';
   return 'tone-warn';
 }
 
@@ -113,7 +120,7 @@ export function renderDashboardHtml(data: DashboardData): string {
             <td class="mono">${escapeHtml(r.laneId)}</td>
             <td><span class="tag ${stateTone(r.state)}">${escapeHtml(r.state)}</span></td>
             <td>${escapeHtml(r.summary)}</td>
-            <td class="mono">${escapeHtml(r.createdAt.slice(0, 19).replace('T', ' '))}Z</td>
+            <td class="mono">${escapeHtml(formatTimestamp(r.createdAt))}Z</td>
           </tr>`
           )
           .join('\n');
@@ -312,11 +319,11 @@ export function renderDashboardHtml(data: DashboardData): string {
       <div>
         <h1>${escapeHtml(data.config.siteName)}</h1>
         <p class="meta-line">
-          Website Improvement System report for
+          Website Intelligence Sentinel report for
           <a href="${escapeHtml(data.config.siteUrl)}">${escapeHtml(data.config.siteUrl)}</a>
         </p>
       </div>
-      <p class="meta-line mono">Generated ${escapeHtml(data.generatedAt.slice(0, 19).replace('T', ' '))}Z</p>
+      <p class="meta-line mono">Generated ${escapeHtml(formatTimestamp(data.generatedAt))}Z</p>
     </header>
 
     <div class="grid">
@@ -418,7 +425,7 @@ export function renderDashboardHtml(data: DashboardData): string {
     </section>
 
     <footer>
-      <span>Website Improvement System (WIS) v0.1</span>
+      <span>Website Intelligence Sentinel (WIS) v0.1</span>
       <span>Zero external runtime dependencies</span>
     </footer>
   </div>

@@ -73,6 +73,72 @@ export interface StarterConfigOptions {
   routes?: string[];
 }
 
+function safeRealpath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const trailing: string[] = [];
+  let current = resolved;
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) return resolved;
+    trailing.unshift(path.basename(current));
+    current = parent;
+  }
+  try {
+    const realBase = fs.realpathSync(current);
+    return trailing.length > 0 ? path.join(realBase, ...trailing) : realBase;
+  } catch {
+    return resolved;
+  }
+}
+
+export function isPathInsideRoot(rootDir: string, candidatePath: string): boolean {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(resolvedRoot, candidatePath);
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    return false;
+  }
+
+  // Also check canonical realpath containment when root exists on disk
+  if (fs.existsSync(resolvedRoot)) {
+    const realRoot = safeRealpath(resolvedRoot);
+    const realTarget = safeRealpath(resolvedTarget);
+    const realRel = path.relative(realRoot, realTarget);
+    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function validateContainedConfigPath(
+  value: string,
+  fieldName: string,
+  rootDir?: string
+): string | null {
+  if (!value.trim()) {
+    return `${fieldName} must be a non-empty path inside the project root.`;
+  }
+  if (!rootDir) {
+    if (path.isAbsolute(value)) {
+      return `${fieldName} must stay inside the project root (absolute paths are not allowed).`;
+    }
+    const virtualRoot = path.resolve('/wis-virtual-root');
+    const resolved = path.resolve(virtualRoot, value);
+    const rel = path.relative(virtualRoot, resolved);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      return `${fieldName} must stay inside the project root (path traversal is not allowed).`;
+    }
+    return null;
+  }
+
+  if (!isPathInsideRoot(rootDir, value)) {
+    return `${fieldName} must resolve inside the project root directory.`;
+  }
+  return null;
+}
+
 export function createStarterConfig(options: StarterConfigOptions = {}): WisConfig {
   const siteName = options.siteName?.trim() || 'Acme Studio';
   const siteUrl = normalizeSiteUrl(options.siteUrl?.trim() || 'https://example.com');
@@ -136,7 +202,7 @@ const VALID_INDEXING = new Set<IndexingProvider>(['mock', 'bing-indexnow']);
 const VALID_CRAWLER = new Set<CrawlerProvider>(['mock', 'firecrawl']);
 const VALID_LLM = new Set<LlmProvider>(['mock', 'anthropic']);
 
-export function validateConfig(raw: unknown): ConfigValidationResult {
+export function validateConfig(raw: unknown, rootDir?: string): ConfigValidationResult {
   const errors: string[] = [];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { valid: false, errors: ['Config must be a JSON object.'] };
@@ -155,23 +221,98 @@ export function validateConfig(raw: unknown): ConfigValidationResult {
   if (obj.description !== undefined && typeof obj.description !== 'string') {
     errors.push('description must be a string.');
   }
-  if (
-    obj.contentDirs !== undefined &&
-    (!Array.isArray(obj.contentDirs) || !obj.contentDirs.every((d) => typeof d === 'string'))
-  ) {
-    errors.push('contentDirs must be an array of directory paths.');
+  if (obj.contentDirs !== undefined) {
+    if (!Array.isArray(obj.contentDirs) || !obj.contentDirs.every((d) => typeof d === 'string')) {
+      errors.push('contentDirs must be an array of directory paths.');
+    } else {
+      for (let i = 0; i < obj.contentDirs.length; i += 1) {
+        const pathErr = validateContainedConfigPath(
+          obj.contentDirs[i] as string,
+          `contentDirs[${i}]`,
+          rootDir
+        );
+        if (pathErr) errors.push(pathErr);
+      }
+    }
   }
-  if (obj.publicDir !== undefined && typeof obj.publicDir !== 'string') {
-    errors.push('publicDir must be a string.');
+  if (obj.publicDir !== undefined) {
+    if (typeof obj.publicDir !== 'string') {
+      errors.push('publicDir must be a string.');
+    } else {
+      const pathErr = validateContainedConfigPath(obj.publicDir, 'publicDir', rootDir);
+      if (pathErr) errors.push(pathErr);
+    }
   }
-  if (obj.stateDir !== undefined && typeof obj.stateDir !== 'string') {
-    errors.push('stateDir must be a string.');
+  if (obj.stateDir !== undefined) {
+    if (typeof obj.stateDir !== 'string') {
+      errors.push('stateDir must be a string.');
+    } else {
+      const pathErr = validateContainedConfigPath(obj.stateDir, 'stateDir', rootDir);
+      if (pathErr) errors.push(pathErr);
+    }
   }
   if (
     obj.routes !== undefined &&
     (!Array.isArray(obj.routes) || !obj.routes.every((r) => typeof r === 'string'))
   ) {
     errors.push('routes must be an array of URL path strings.');
+  }
+
+  if (obj.aeo !== undefined) {
+    if (!obj.aeo || typeof obj.aeo !== 'object' || Array.isArray(obj.aeo)) {
+      errors.push('aeo must be an object.');
+    } else {
+      const aeoRaw = obj.aeo as Record<string, unknown>;
+      if (
+        aeoRaw.trainCrawlers !== undefined &&
+        (!Array.isArray(aeoRaw.trainCrawlers) ||
+          !aeoRaw.trainCrawlers.every((c) => typeof c === 'string' && c.trim().length > 0))
+      ) {
+        errors.push('aeo.trainCrawlers must be an array of non-empty strings.');
+      }
+      if (
+        aeoRaw.citeCrawlers !== undefined &&
+        (!Array.isArray(aeoRaw.citeCrawlers) ||
+          !aeoRaw.citeCrawlers.every((c) => typeof c === 'string' && c.trim().length > 0))
+      ) {
+        errors.push('aeo.citeCrawlers must be an array of non-empty strings.');
+      }
+      if (aeoRaw.coreLinks !== undefined) {
+        if (
+          !Array.isArray(aeoRaw.coreLinks) ||
+          !aeoRaw.coreLinks.every(
+            (link) =>
+              link &&
+              typeof link === 'object' &&
+              !Array.isArray(link) &&
+              typeof (link as Record<string, unknown>).title === 'string' &&
+              typeof (link as Record<string, unknown>).url === 'string' &&
+              typeof (link as Record<string, unknown>).description === 'string'
+          )
+        ) {
+          errors.push('aeo.coreLinks must be an array of { title, url, description } objects.');
+        }
+      }
+    }
+  }
+
+  if (obj.qualityGates !== undefined) {
+    if (
+      !obj.qualityGates ||
+      typeof obj.qualityGates !== 'object' ||
+      Array.isArray(obj.qualityGates)
+    ) {
+      errors.push('qualityGates must be an object.');
+    } else {
+      const gatesRaw = obj.qualityGates as Record<string, unknown>;
+      if (
+        gatesRaw.ignorePaths !== undefined &&
+        (!Array.isArray(gatesRaw.ignorePaths) ||
+          !gatesRaw.ignorePaths.every((p) => typeof p === 'string'))
+      ) {
+        errors.push('qualityGates.ignorePaths must be an array of strings.');
+      }
+    }
   }
 
   const connectorsObj =
@@ -255,7 +396,7 @@ export function validateConfig(raw: unknown): ConfigValidationResult {
           ? gatesObj.designEnabled
           : starter.qualityGates.designEnabled,
       maxUppercaseRules:
-        typeof gatesObj.maxUppercaseRules === 'number'
+        typeof gatesObj.maxUppercaseRules === 'number' && Number.isFinite(gatesObj.maxUppercaseRules)
           ? gatesObj.maxUppercaseRules
           : starter.qualityGates.maxUppercaseRules,
       ignorePaths: Array.isArray(gatesObj.ignorePaths)
@@ -275,6 +416,13 @@ export interface LoadedConfig {
 
 export function loadConfig(rootDir: string, explicitConfigPath?: string): LoadedConfig {
   const resolvedRoot = path.resolve(rootDir);
+  if (!fs.existsSync(resolvedRoot)) {
+    throw new Error(`Directory does not exist: ${resolvedRoot}`);
+  }
+  if (!fs.statSync(resolvedRoot).isDirectory()) {
+    throw new Error(`Path is not a directory: ${resolvedRoot}`);
+  }
+
   const candidate = explicitConfigPath
     ? path.resolve(explicitConfigPath)
     : path.join(resolvedRoot, 'wis.config.json');
@@ -289,14 +437,15 @@ export function loadConfig(rootDir: string, explicitConfigPath?: string): Loaded
         `Invalid JSON in ${candidate}: ${err instanceof Error ? err.message : String(err)}`
       );
     }
-    const validation = validateConfig(parsed);
+    const effectiveRoot = explicitConfigPath ? path.dirname(candidate) : resolvedRoot;
+    const validation = validateConfig(parsed, effectiveRoot);
     if (!validation.valid || !validation.config) {
       throw new Error(`Invalid wis.config.json (${candidate}): ${validation.errors.join(' ')}`);
     }
     return {
       config: validation.config,
       configPath: candidate,
-      rootDir: explicitConfigPath ? path.dirname(candidate) : resolvedRoot,
+      rootDir: effectiveRoot,
     };
   }
 

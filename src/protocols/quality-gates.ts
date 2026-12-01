@@ -3,6 +3,9 @@ import path from 'node:path';
 
 export type GateKind = 'copy' | 'design';
 
+export const MAX_SCAN_FILE_BYTES = 512 * 1024; // 512 KB
+export const MAX_AVG_LINE_LENGTH = 4000;
+
 export interface QualityFinding {
   gate: GateKind;
   code: string;
@@ -43,13 +46,15 @@ export const COPY_TELL_RULES: CopyRule[] = [
   // Chatbot / meta openers and closers
   {
     code: 'chatbot_opener',
-    pattern: /^(?:great question!|certainly!|of course!|here is an overview:?|here's what you need to know:?)\s*/gim,
+    pattern:
+      /^(?:great question!|certainly!|of course!|here is an overview:?|here's what you need to know:?)\s*/gim,
     replacement: '',
     action: 'Remove conversational AI opener and lead directly with the point.',
   },
   {
     code: 'chatbot_closer',
-    pattern: /(?:i hope this helps!|let me know if you'd like me to expand[^\n]*|the future looks bright[^\n]*)/gi,
+    pattern:
+      /(?:i hope this helps!|let me know if you'd like me to expand[^\n]{0,200}|the future looks bright[^\n]{0,200})/gi,
     replacement: '',
     action: 'Delete generic AI sign-off and end with concrete next steps.',
   },
@@ -259,55 +264,54 @@ export const COPY_TELL_RULES: CopyRule[] = [
   {
     code: 'rhetorical_ai_cliches',
     pattern:
-      /(?:\bThe\s+Old\s+Way\s+vs\.?\s+The\s+New\s+Way\b|\bNot\s+Just\s+[A-Za-z]+\s*[—,-]\s*It['’]s\b|\bwhat\s+[\w\s]{1,30}\s+(?:skip|skips|miss|misses|ignore|ignores|overlook|overlooks)\s+is\b|\bhere['’]s\s+the\s+thing\b|\bthe\s+real\s+question\s+is\b|\bat\s+its\s+core,)/gi,
+      /(?:\bThe\s+Old\s+Way\s+vs\.?\s+The\s+New\s+Way\b|\bNot\s+Just\s+[A-Za-z]{1,40}\s*[—,-]\s*It['’]s\b|\bwhat\s+[A-Za-z0-9_]+(?:\s+[A-Za-z0-9_]+){0,5}\s+(?:skip|skips|miss|misses|ignore|ignores|overlook|overlooks)\s+is\b|\bhere['’]s\s+the\s+thing\b|\bthe\s+real\s+question\s+is\b|\bat\s+its\s+core,)/gi,
     replacement: '',
     action: 'Rewrite rhetorical AI cliches as direct, concrete statements.',
   },
 ];
 
-// Design-tell regexes (18 deterministic checks)
-const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
-const JSX_COMMENT_RE = /\{\s*\/\*[\s\S]*?\*\/\s*\}/g;
-const BLOCK_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
-
+// Design-tell regexes (20 deterministic checks with bounded quantifiers to prevent ReDoS)
 const EYEBROW_CLASS_RE =
-  /(?:class|className)\s*=\s*["'`][^"'`]*\b(?:eyebrow|card-eyebrow|hero-eyebrow|section-eyebrow|kicker|kicker-pill|pre-header|sub-tracker|overline|pill-badge|status-pill|badge-pill)\b[^"'`]*["'`]/gi;
+  /(?:class|className)\s*=\s*["'`][^"'`]{0,300}\b(?:eyebrow|card-eyebrow|hero-eyebrow|section-eyebrow|kicker|kicker-pill|pre-header|sub-tracker|overline|pill-badge|status-pill|badge-pill)\b[^"'`]{0,300}["'`]/gi;
 const EYEBROW_SELECTOR_RE =
   /(?<![a-zA-Z0-9_-])\.(?:eyebrow|card-eyebrow|hero-eyebrow|section-eyebrow|kicker|kicker-pill|pre-header|sub-tracker|overline|pill-badge|status-pill)\b/gi;
 const TAILWIND_EYEBROW_RE =
-  /class(?:Name)?\s*=\s*["'`][^"'`]*(?:\buppercase\b[^"'`]*\btracking-(?:wider|widest|\[[^\]]+\])|\btracking-(?:wider|widest|\[[^\]]+\])[^"'`]*\buppercase\b)[^"'`]*["'`]/gi;
+  /class(?:Name)?\s*=\s*["'`][^"'`]{0,300}(?:\buppercase\b[^"'`]{0,300}\btracking-(?:wider|widest|\[[^\]]{1,40}\])|\btracking-(?:wider|widest|\[[^\]]{1,40}\])[^"'`]{0,300}\buppercase\b)[^"'`]{0,300}["'`]/gi;
 const INLINE_EYEBROW_STYLE_RE =
-  /style\s*=\s*["'][^"']*(?:text-transform\s*:\s*uppercase[^"']*letter-spacing|letter-spacing[^"']*text-transform\s*:\s*uppercase)[^"']*["']/gi;
-const EYEBROW_PROP_RE = /<[A-Z][A-Za-z0-9_]*\b[^>]*\beyebrow\s*=\s*["'{]/g;
+  /style\s*=\s*["'][^"']{0,300}(?:text-transform\s*:\s*uppercase[^"']{0,300}letter-spacing|letter-spacing[^"']{0,300}text-transform\s*:\s*uppercase)[^"']{0,300}["']/gi;
+const EYEBROW_PROP_RE = /<[A-Z][A-Za-z0-9_]{0,80}\b[^>]{0,300}\beyebrow\s*=\s*["'{]/g;
 const UPPERCASE_RULE_RE = /text-transform\s*:\s*uppercase/gi;
 const MECHANICAL_STEP_RE =
   /(?:\b(?:STEP|PHASE|PILLAR|STAGE)\s+0?[1-9]\b|\b0[1-9]\s*[·•—:-]\s*[A-Z])/g;
 const LEFT_ACCENT_RAIL_RE =
   /(?:nth-child\(\s*3n\s*\+\s*[123]\s*\)|\bband-bar\b|border-left\s*:\s*(?:[4-9]|1\d)px\s+solid|\bborder-l-(?:4|8|\[[4-9]px\]|\[1\dpx\]))/gi;
 const MID_HEADLINE_SPAN_RE =
-  /(?:<h[12]\b[^>]*>[^<]*<(?:span|em)\b[^>]*style\s*=\s*["'][^"']*color\s*:|<h[12]\b[^>]*>[^<]*<(?:span|em)\b[^>]*class(?:Name)?\s*=\s*["'][^"']*(?:accent|highlight|text-(?:red|blue|indigo|purple|violet|amber|emerald|teal|cyan|orange|yellow))|poster-headline[^>]*>[\s\S]{0,240}<(?:span|em)\b)/gi;
-const THREE_RULES_RE = /\bTHREE\s+[A-Z0-9_-]+\s+RULES\b/g;
+  /(?:<h[12]\b[^>]{0,200}>[^<]{0,300}<(?:span|em)\b[^>]{0,200}style\s*=\s*["'][^"']{0,200}color\s*:|<h[12]\b[^>]{0,200}>[^<]{0,300}<(?:span|em)\b[^>]{0,200}class(?:Name)?\s*=\s*["'][^"']{0,200}(?:accent|highlight|text-(?:red|blue|indigo|purple|violet|amber|emerald|teal|cyan|orange|yellow))|poster-headline[^>]{0,200}>[\s\S]{0,240}<(?:span|em)\b)/gi;
+const THREE_RULES_RE = /\bTHREE\s+[A-Z0-9_-]{1,40}\s+RULES\b/g;
 const GLASSMORPHISM_RE =
-  /(?:(?:-webkit-)?backdrop-filter\s*:\s*blur\s*\(|\bbackdrop-blur(?:-[a-z0-9[\]]+)?\b)/gi;
+  /(?:(?:-webkit-)?backdrop-filter\s*:\s*blur\s*\(|\bbackdrop-blur(?:-[a-z0-9[\]]{1,24})?\b)/gi;
 const AI_TECH_GRADIENT_RE =
-  /(?:\b(?:from|via|to)-(?:indigo|violet|purple)-[3-9]00\b|(?:linear|radial)-gradient\([^)]*(?:#6366f1|#4f46e5|#7c3aed|#8b5cf6|#a855f7|#9333ea|rgba?\(\s*(?:99|79|124|139|168)\s*,)[^)]*\))/gi;
+  /(?:\b(?:from|via|to)-(?:indigo|violet|purple)-[3-9]00\b|(?:linear|radial)-gradient\([^)]{0,300}(?:#6366f1|#4f46e5|#7c3aed|#8b5cf6|#a855f7|#9333ea|rgba?\(\s*(?:99|79|124|139|168)\s*,)[^)]{0,300}\))/gi;
 const STATUS_PING_DOT_RE =
-  /<(?:span|div)\b[^>]*class(?:Name)?\s*=\s*["'`][^"'`]*\banimate-(?:ping|pulse)\b[^"'`]*\brounded-full\b[^"'`]*["'`]|<(?:span|div)\b[^>]*class(?:Name)?\s*=\s*["'`][^"'`]*\brounded-full\b[^"'`]*\banimate-(?:ping|pulse)\b[^"'`]*["'`]/gi;
+  /<(?:span|div)\b[^>]{0,200}class(?:Name)?\s*=\s*["'`][^"'`]{0,300}\banimate-(?:ping|pulse)\b[^"'`]{0,300}\brounded-full\b[^"'`]{0,300}["'`]|<(?:span|div)\b[^>]{0,200}class(?:Name)?\s*=\s*["'`][^"'`]{0,300}\brounded-full\b[^"'`]{0,300}\banimate-(?:ping|pulse)\b[^"'`]{0,300}["'`]/gi;
 const EM_DASH_RE = /(?:—|\u2014|&mdash;|&#8212;|&#x2014;)/gi;
 const RHETORICAL_CLICHE_RE =
-  /(?:\bThe\s+Old\s+Way\s+vs\.?\s+The\s+New\s+Way\b|\bNot\s+Just\s+[A-Za-z]+\s*[—,-]\s*It['’]s\b|\bwhat\s+[\w\s]{1,30}\s+(?:skip|skips|miss|misses|ignore|ignores|overlook|overlooks)\s+is\b|\bhere['’]s\s+the\s+thing\b|\bthe\s+real\s+question\s+is\b|\bat\s+its\s+core,)/gi;
+  /(?:\bThe\s+Old\s+Way\s+vs\.?\s+The\s+New\s+Way\b|\bNot\s+Just\s+[A-Za-z]{1,40}\s*[—,-]\s*It['’]s\b|\bwhat\s+[A-Za-z0-9_]+(?:\s+[A-Za-z0-9_]+){0,5}\s+(?:skip|skips|miss|misses|ignore|ignores|overlook|overlooks)\s+is\b|\bhere['’]s\s+the\s+thing\b|\bthe\s+real\s+question\s+is\b|\bat\s+its\s+core,)/gi;
 const TRANSITION_ALL_RE = /(?:\btransition\s*:\s*all\b|\btransition-all\b)/gi;
 const WILL_CHANGE_ALL_RE = /\bwill-change\s*:\s*all\b/gi;
 const OUTLINE_NONE_RE = /(?:\boutline-none\b|\boutline\s*:\s*(?:none|0)\b)/gi;
-const CLICKABLE_NON_SEMANTIC_RE = /<(?:div|span)\b[^>]*\bonClick\s*=/gi;
-const INERT_LINK_RE = /<a\b[^>]*\bhref\s*=\s*["'](?:#|javascript:\s*void\s*\(0\))["']/gi;
+const CLICKABLE_NON_SEMANTIC_RE = /<(?:div|span)\b[^>]{0,300}\bonClick\s*=/gi;
+const INERT_LINK_RE = /<a\b[^>]{0,300}\bhref\s*=\s*["'](?:#|javascript:\s*void\s*\(0\))["']/gi;
 const SCALE_ZERO_RE = /(?:\bscale\s*\(\s*0(?:\.0+)?\s*\)|\bscale-0\b)/gi;
 
 const COPY_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.html', '.htm', '.jsx', '.tsx']);
 const DESIGN_EXTENSIONS = new Set(['.html', '.htm', '.css', '.svg', '.tsx', '.jsx', '.mdx']);
+const FIXABLE_PROSE_EXTENSIONS = new Set(['.md', '.mdx', '.txt']);
 
-function keepNewlines(match: string): string {
-  return '\n'.repeat((match.match(/\n/g) ?? []).length);
+function isMinifiedText(text: string): boolean {
+  if (text.length <= MAX_AVG_LINE_LENGTH) return false;
+  const lineCount = (text.match(/\n/g)?.length ?? 0) + 1;
+  return text.length / lineCount > MAX_AVG_LINE_LENGTH;
 }
 
 function lineNumberAt(text: string, index: number): number {
@@ -318,29 +322,303 @@ function lineNumberAt(text: string, index: number): number {
   return lines;
 }
 
-function stripCommentsPreserveLines(text: string): string {
-  const withoutBlocks = text
-    .replace(HTML_COMMENT_RE, keepNewlines)
-    .replace(JSX_COMMENT_RE, keepNewlines)
-    .replace(BLOCK_COMMENT_RE, keepNewlines);
+function preserveOnlyNewlines(segment: string): string {
+  let count = 0;
+  for (let i = 0; i < segment.length; i += 1) {
+    if (segment.charCodeAt(i) === 10) count += 1;
+  }
+  return '\n'.repeat(count);
+}
 
-  return withoutBlocks
+// Linear-time O(N) delimited block stripper (immune to ReDoS on unclosed tokens)
+function stripDelimitedPreserveLines(text: string, open: string, close: string): string {
+  let out = '';
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf(open, pos);
+    if (start === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    const end = text.indexOf(close, start + open.length);
+    if (end === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    out += text.slice(pos, start);
+    out += preserveOnlyNewlines(text.slice(start, end + close.length));
+    pos = end + close.length;
+  }
+  return out;
+}
+
+function stripHtmlTagBlockPreserveLines(text: string, tagName: string): string {
+  const lower = text.toLowerCase();
+  const openPrefix = `<${tagName}`;
+  const closeToken = `</${tagName}>`;
+  let out = '';
+  let pos = 0;
+  while (pos < text.length) {
+    const start = lower.indexOf(openPrefix, pos);
+    if (start === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    const openEnd = lower.indexOf('>', start + openPrefix.length);
+    if (openEnd === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    const closeIdx = lower.indexOf(closeToken, openEnd + 1);
+    if (closeIdx === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    out += text.slice(pos, start);
+    out += preserveOnlyNewlines(text.slice(start, closeIdx + closeToken.length));
+    pos = closeIdx + closeToken.length;
+  }
+  return out;
+}
+
+function stripCommentsPreserveLines(text: string): string {
+  let out = stripDelimitedPreserveLines(text, '<!--', '-->');
+  out = stripDelimitedPreserveLines(out, '{/*', '*/}');
+  out = stripDelimitedPreserveLines(out, '/*', '*/');
+
+  return out
     .split('\n')
     .map((line) => (line.trimStart().startsWith('//') ? '' : line))
     .join('\n');
 }
 
-function stripCodeBlocksForCopy(text: string, ext: string): string {
-  let out = text;
-  if (ext === '.md' || ext === '.mdx') {
-    out = out.replace(/```[\s\S]*?```/g, keepNewlines);
-    out = out.replace(/`[^`\n]+`/g, (m) => ' '.repeat(m.length));
-  } else if (ext === '.html' || ext === '.htm') {
-    out = out.replace(/<script[\s\S]*?<\/script>/gi, keepNewlines);
-    out = out.replace(/<style[\s\S]*?<\/style>/gi, keepNewlines);
-    out = out.replace(HTML_COMMENT_RE, keepNewlines);
+interface InlineSpan {
+  protected: boolean;
+  text: string;
+}
+
+// Linear-time O(N) inline tokenizer for Markdown/text prose lines.
+// Protects inline `code`, HTML tags & attributes, Markdown link destinations ](url), and raw http(s):// URLs.
+function splitInlineProtectedSpans(line: string): InlineSpan[] {
+  const spans: InlineSpan[] = [];
+  let proseStart = 0;
+  let i = 0;
+
+  const flushProse = (end: number): void => {
+    if (end > proseStart) {
+      spans.push({ protected: false, text: line.slice(proseStart, end) });
+    }
+  };
+
+  while (i < line.length) {
+    const ch = line[i];
+
+    // 1. Inline code span (`...` or ``...``) — bounded scan to stay strictly O(N)
+    if (ch === '`') {
+      let tickCount = 0;
+      while (i + tickCount < line.length && line[i + tickCount] === '`') {
+        tickCount += 1;
+      }
+      const closer = '`'.repeat(tickCount);
+      const searchWindow = line.slice(i + tickCount, i + tickCount + 500);
+      const relClose = searchWindow.indexOf(closer);
+      if (relClose !== -1) {
+        flushProse(i);
+        const end = i + tickCount + relClose + tickCount;
+        spans.push({ protected: true, text: line.slice(i, end) });
+        i = end;
+        proseStart = i;
+        continue;
+      }
+      i += tickCount;
+      continue;
+    }
+
+    // 2. HTML tags (<tag attr="...">, </tag>) or autolinks (<https://...>) — bounded O(1) lookahead
+    if (ch === '<') {
+      const head = line.slice(i, i + 40);
+      if (/^<(?:\/?[A-Za-z][A-Za-z0-9-]*(?=[\s/>])|https?:\/\/)/i.test(head)) {
+        const limit = Math.min(line.length, i + 500);
+        let j = i + 1;
+        let quote: string | null = null;
+        while (j < limit) {
+          const c = line[j];
+          if (quote) {
+            if (c === quote) quote = null;
+          } else if (c === '"' || c === "'") {
+            quote = c;
+          } else if (c === '<') {
+            // Unclosed tag before next '<'
+            j = limit;
+            break;
+          } else if (c === '>') {
+            break;
+          }
+          j += 1;
+        }
+        if (j < limit && line[j] === '>') {
+          flushProse(i);
+          const end = j + 1;
+          spans.push({ protected: true, text: line.slice(i, end) });
+          i = end;
+          proseStart = i;
+          continue;
+        }
+      }
+    }
+
+    // 3. Markdown link/image destination: ](url "optional title") — bounded scan
+    if (ch === ']' && line[i + 1] === '(') {
+      const limit = Math.min(line.length, i + 500);
+      let j = i + 2;
+      let depth = 1;
+      while (j < limit && depth > 0) {
+        if (line[j] === '\\' && j + 1 < limit) {
+          j += 2;
+          continue;
+        }
+        if (line[j] === '(') depth += 1;
+        else if (line[j] === ')') depth -= 1;
+        j += 1;
+      }
+      if (depth === 0) {
+        flushProse(i);
+        spans.push({ protected: true, text: line.slice(i, j) });
+        i = j;
+        proseStart = i;
+        continue;
+      }
+    }
+
+    // 4. Raw http(s):// URLs
+    if (
+      (ch === 'h' || ch === 'H') &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1])) &&
+      /^https?:\/\//i.test(line.slice(i, i + 8))
+    ) {
+      const limit = Math.min(line.length, i + 500);
+      let j = i;
+      while (j < limit && !/[\s<>()[\]"'`]/.test(line[j])) {
+        j += 1;
+      }
+      // Don't swallow trailing sentence punctuation like period or comma
+      while (j > i && /[.,;:!?]/.test(line[j - 1])) {
+        j -= 1;
+      }
+      if (j > i + 8) {
+        flushProse(i);
+        spans.push({ protected: true, text: line.slice(i, j) });
+        i = j;
+        proseStart = i;
+        continue;
+      }
+    }
+
+    i += 1;
   }
-  return out;
+
+  flushProse(line.length);
+  return spans;
+}
+
+function isFenceLine(line: string): { char: '`' | '~'; count: number } | null {
+  const trimmed = line.trimStart();
+  const match = trimmed.match(/^(`{3,}|~{3,})/);
+  if (!match) return null;
+  const seq = match[1];
+  return { char: seq[0] as '`' | '~', count: seq.length };
+}
+
+function isReferenceLinkDefLine(line: string): boolean {
+  return /^ {0,3}\[[^\]]{1,200}\]:\s*\S+/.test(line);
+}
+
+function isIndentedCodeLine(line: string, prevWasList: boolean): boolean {
+  if (!line.trim()) return false;
+  if (prevWasList) return false;
+  return /^(?: {4,}|\t)/.test(line);
+}
+
+function isListLine(line: string): boolean {
+  return /^\s*(?:[-*+]|\d+[.)])\s+/.test(line);
+}
+
+function stripCodeBlocksForCopy(text: string, ext: string): string {
+  if (ext === '.html' || ext === '.htm') {
+    let out = stripHtmlTagBlockPreserveLines(text, 'script');
+    out = stripHtmlTagBlockPreserveLines(out, 'style');
+    out = stripDelimitedPreserveLines(out, '<!--', '-->');
+    return out;
+  }
+
+  if (!FIXABLE_PROSE_EXTENSIONS.has(ext)) {
+    return text;
+  }
+
+  const lines = text.split('\n');
+  const outLines: string[] = [];
+  let inFrontmatter = false;
+  let fence: { char: '`' | '~'; count: number } | null = null;
+  let prevWasList = false;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    const trimmed = line.trim();
+
+    // YAML frontmatter at top of file
+    if (idx === 0 && trimmed === '---') {
+      inFrontmatter = true;
+      outLines.push('');
+      continue;
+    }
+    if (inFrontmatter) {
+      if (trimmed === '---' || trimmed === '...') {
+        inFrontmatter = false;
+      }
+      outLines.push('');
+      continue;
+    }
+
+    // Fenced code blocks (``` or ~~~)
+    const fenceMarker = isFenceLine(line);
+    if (fence) {
+      if (
+        fenceMarker &&
+        fenceMarker.char === fence.char &&
+        fenceMarker.count >= fence.count &&
+        trimmed.replace(/[`~]/g, '') === ''
+      ) {
+        fence = null;
+      }
+      outLines.push('');
+      continue;
+    }
+    if (fenceMarker) {
+      fence = fenceMarker;
+      outLines.push('');
+      continue;
+    }
+
+    // Indented code blocks & reference link definitions
+    if (isIndentedCodeLine(line, prevWasList) || isReferenceLinkDefLine(line)) {
+      outLines.push('');
+      continue;
+    }
+
+    if (trimmed.length > 0) {
+      prevWasList = isListLine(line);
+    } else {
+      prevWasList = false;
+    }
+
+    // Replace protected inline spans with equal-length spaces so line/column offsets stay intact
+    const spans = splitInlineProtectedSpans(line);
+    outLines.push(
+      spans.map((s) => (s.protected ? ' '.repeat(s.text.length) : s.text)).join('')
+    );
+  }
+
+  return outLines.join('\n');
 }
 
 function matchAllFresh(re: RegExp, text: string): RegExpMatchArray[] {
@@ -372,39 +650,123 @@ export function scanCopyTells(text: string, filePath = 'input.md'): QualityFindi
   return findings;
 }
 
-export function scrubCopyText(text: string, ext = '.md'): string {
-  // Preserve fenced code blocks in Markdown while scrubbing prose lines
-  const lines = text.split('\n');
-  let inFence = false;
+function applyMatchCase(matched: string, replacement: string): string {
+  if (!replacement) return replacement;
+  const trimmed = matched.trimStart();
+  if (!trimmed) return replacement;
+  const letters = trimmed.replace(/[^A-Za-z]/g, '');
+  if (letters.length > 1 && letters === letters.toUpperCase()) {
+    return replacement.toUpperCase();
+  }
+  const firstChar = trimmed[0];
+  if (firstChar >= 'A' && firstChar <= 'Z') {
+    return replacement[0].toUpperCase() + replacement.slice(1);
+  }
+  return replacement;
+}
 
-  const scrubbedLines = lines.map((line) => {
-    if ((ext === '.md' || ext === '.mdx') && line.trimStart().startsWith('```')) {
-      inFence = !inFence;
+function scrubProseSegment(segment: string, isLineStart: boolean): string {
+  let current = segment;
+  let removedOpener = false;
+
+  for (const rule of COPY_TELL_RULES) {
+    if (rule.code === 'rhetorical_ai_cliches') continue;
+    if (rule.code === 'chatbot_opener' && !isLineStart) continue;
+    if (rule.code === 'no_em_dash') {
+      current = current
+        .replace(/\s+(?:—|\u2014|&mdash;|&#8212;|&#x2014;)\s+/gi, ', ')
+        .replace(/(?:—|\u2014|&mdash;|&#8212;|&#x2014;)/gi, ', ');
+      continue;
+    }
+
+    const re = new RegExp(rule.pattern.source, rule.pattern.flags);
+    current = current.replace(re, (match) => {
+      if (rule.code === 'chatbot_opener') {
+        removedOpener = true;
+        return '';
+      }
+      return applyMatchCase(match, rule.replacement);
+    });
+  }
+
+  if (removedOpener) {
+    current = current.replace(/^(\s*)([a-z])/, (_m, ws: string, ch: string) => `${ws}${ch.toUpperCase()}`);
+  }
+
+  const leadingMatch = current.match(/^(\s*)/);
+  const leading = leadingMatch ? leadingMatch[1] : '';
+  const trailingMatch = current.match(/(\s*)$/);
+  const trailing = trailingMatch ? trailingMatch[1] : '';
+  const core = current
+    .slice(leading.length, current.length - trailing.length)
+    .replace(/,\s*,+/g, ',')
+    .replace(/ {2,}/g, ' ');
+  return `${leading}${core}${trailing}`;
+}
+
+export function scrubCopyText(text: string, ext = '.md'): string {
+  const normalizedExt = ext.toLowerCase();
+  if (!FIXABLE_PROSE_EXTENSIONS.has(normalizedExt)) {
+    return text;
+  }
+
+  const lines = text.split('\n');
+  let inFrontmatter = false;
+  let fence: { char: '`' | '~'; count: number } | null = null;
+  let prevWasList = false;
+
+  const scrubbedLines = lines.map((line, idx) => {
+    const trimmed = line.trim();
+
+    // Skip YAML frontmatter
+    if (idx === 0 && trimmed === '---') {
+      inFrontmatter = true;
       return line;
     }
-    if (inFence) return line;
-
-    let current = line;
-    for (const rule of COPY_TELL_RULES) {
-      if (rule.code === 'rhetorical_ai_cliches') continue;
-      if (rule.code === 'no_em_dash') {
-        current = current
-          .replace(/\s+(?:—|\u2014|&mdash;|&#8212;|&#x2014;)\s+/gi, ', ')
-          .replace(/(?:—|\u2014|&mdash;|&#8212;|&#x2014;)/gi, ', ');
-        continue;
+    if (inFrontmatter) {
+      if (trimmed === '---' || trimmed === '...') {
+        inFrontmatter = false;
       }
-      const re = new RegExp(rule.pattern.source, rule.pattern.flags);
-      current = current.replace(re, rule.replacement);
+      return line;
     }
-    // Tidy duplicate commas/spaces without stripping leading indentation
-    const leadingMatch = current.match(/^(\s*)/);
-    const leading = leadingMatch ? leadingMatch[1] : '';
-    const body = current
-      .slice(leading.length)
-      .replace(/,\s*,+/g, ',')
-      .replace(/ {2,}/g, ' ')
-      .trimEnd();
-    return `${leading}${body}`;
+
+    // Skip fenced code blocks (``` and ~~~)
+    const fenceMarker = isFenceLine(line);
+    if (fence) {
+      if (
+        fenceMarker &&
+        fenceMarker.char === fence.char &&
+        fenceMarker.count >= fence.count &&
+        trimmed.replace(/[`~]/g, '') === ''
+      ) {
+        fence = null;
+      }
+      return line;
+    }
+    if (fenceMarker) {
+      fence = fenceMarker;
+      return line;
+    }
+
+    // Skip indented code blocks and reference link definitions
+    if (isIndentedCodeLine(line, prevWasList) || isReferenceLinkDefLine(line)) {
+      return line;
+    }
+
+    if (trimmed.length > 0) {
+      prevWasList = isListLine(line);
+    } else {
+      prevWasList = false;
+    }
+
+    const spans = splitInlineProtectedSpans(line);
+    const rebuilt = spans
+      .map((span, spanIdx) =>
+        span.protected ? span.text : scrubProseSegment(span.text, spanIdx === 0)
+      )
+      .join('');
+
+    return rebuilt.trimEnd();
   });
 
   return scrubbedLines.join('\n');
@@ -715,25 +1077,55 @@ export interface RunQualityGatesOptions {
   baseDir?: string;
 }
 
+export function getDefaultGateTargets(rootDir: string): string[] {
+  return [path.resolve(rootDir)];
+}
+
 function collectGateFiles(targets: string[], ignorePaths: string[]): string[] {
   const ignore = new Set(ignorePaths);
   const collected: string[] = [];
-  const seen = new Set<string>();
+  const seenRealFiles = new Set<string>();
+  const seenRealDirs = new Set<string>();
 
   const walk = (targetPath: string): void => {
     const resolved = path.resolve(targetPath);
-    if (!fs.existsSync(resolved)) return;
-    const stat = fs.statSync(resolved);
+    let lstat: fs.Stats;
+    try {
+      lstat = fs.lstatSync(resolved);
+    } catch {
+      return;
+    }
+
+    let real: string;
+    let stat: fs.Stats;
+    try {
+      real = fs.realpathSync(resolved);
+      stat = lstat.isSymbolicLink() ? fs.statSync(real) : lstat;
+    } catch {
+      // Broken symlink or unreadable target
+      return;
+    }
+
     if (stat.isFile()) {
+      if (stat.size > MAX_SCAN_FILE_BYTES) return;
       const ext = path.extname(resolved).toLowerCase();
-      if ((COPY_EXTENSIONS.has(ext) || DESIGN_EXTENSIONS.has(ext)) && !seen.has(resolved)) {
-        seen.add(resolved);
+      if ((COPY_EXTENSIONS.has(ext) || DESIGN_EXTENSIONS.has(ext)) && !seenRealFiles.has(real)) {
+        seenRealFiles.add(real);
         collected.push(resolved);
       }
       return;
     }
+
     if (stat.isDirectory()) {
-      for (const entry of fs.readdirSync(resolved, { withFileTypes: true })) {
+      if (seenRealDirs.has(real)) return;
+      seenRealDirs.add(real);
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(resolved, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
         if (ignore.has(entry.name)) continue;
         walk(path.join(resolved, entry.name));
       }
@@ -773,9 +1165,14 @@ export function runQualityGates(
     const ext = path.extname(absPath).toLowerCase();
     const displayPath = path.relative(baseDir, absPath) || path.basename(absPath);
     let content = fs.readFileSync(absPath, 'utf8');
+    if (isMinifiedText(content)) {
+      continue;
+    }
+
     let fixed = false;
 
-    if (applyFix && checkCopy && COPY_EXTENSIONS.has(ext)) {
+    // Safe prose-only --fix: strictly .md, .mdx, .txt (never rewrite code/markup files)
+    if (applyFix && checkCopy && FIXABLE_PROSE_EXTENSIONS.has(ext)) {
       const preCopy = scanCopyTells(content, displayPath);
       if (preCopy.length > 0) {
         const scrubbed = scrubCopyText(content, ext);
@@ -821,7 +1218,7 @@ export function runQualityGates(
     apiVersion: 1,
     type: 'wis.quality_gate.v1',
     pass: totalFindings === 0,
-    filesChecked: files.length,
+    filesChecked: results.length,
     filesFixed,
     totalFindings,
     copyFindings: copyFindingsCount,

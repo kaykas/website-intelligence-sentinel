@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -39,6 +42,17 @@ jobs:
 
       - name: Dogfood WIS quality gates
         run: |
-          node bin/wis.mjs gate README.md docs claude-kit examples/studio-site
+          node bin/wis.mjs gate README.md CONTRIBUTING.md SECURITY.md docs claude-kit examples/studio-site
           node bin/wis.mjs dashboard --dir examples/studio-site --gsc examples/studio-site/sample-gsc.csv --out /tmp/wis-ci-dashboard.html
           node bin/wis.mjs gate /tmp/wis-ci-dashboard.html
+
+      - name: Verify npm pack and consumer install
+        run: |
+          TARBALL=$(npm pack --silent)
+          TMP_CONSUMER=$(mktemp -d)
+          cd "$TMP_CONSUMER"
+          npm init -y >/dev/null
+          npm install -D "$GITHUB_WORKSPACE/$TARBALL"
+          npx --no-install wis init --name "CI Studio" --url "https://example.com" --claude
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"ci","version":"0.1.0"},"capabilities":{}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | node ./node_modules/wis-oss/bin/wis.mjs mcp --dir . | grep -q '"wis_audit"'
+          rm -rf "$TMP_CONSUMER" "$GITHUB_WORKSPACE/$TARBALL"

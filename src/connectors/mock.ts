@@ -14,7 +14,7 @@ import type {
   SearchQueryRow,
 } from './types.js';
 
-function parseCsvLine(line: string): string[] {
+function parseCsvLine(line: string, delimiter: ',' | ';' = ','): string[] {
   const values: string[] = [];
   let current = '';
   let inQuotes = false;
@@ -28,7 +28,7 @@ function parseCsvLine(line: string): string[] {
       } else {
         inQuotes = !inQuotes;
       }
-    } else if (ch === ',' && !inQuotes) {
+    } else if (ch === delimiter && !inQuotes) {
       values.push(current.trim());
       current = '';
     } else {
@@ -39,15 +39,41 @@ function parseCsvLine(line: string): string[] {
   return values;
 }
 
-function parseNumber(raw: string | undefined): number {
-  if (!raw) return 0;
-  const cleaned = raw.replace(/[%,\s]/g, '');
+const QUERY_HEADER_NAMES = new Set(['query', 'top queries', 'keyword', 'search query']);
+
+function detectCsvDelimiter(headerLine: string): ',' | ';' {
+  const commaCols = parseCsvLine(headerLine, ',').map((h) => h.toLowerCase());
+  const semiCols = parseCsvLine(headerLine, ';').map((h) => h.toLowerCase());
+  const commaHasQuery = commaCols.some((h) => QUERY_HEADER_NAMES.has(h));
+  const semiHasQuery = semiCols.some((h) => QUERY_HEADER_NAMES.has(h));
+
+  if (!commaHasQuery && semiHasQuery) {
+    return ';';
+  }
+  if (commaCols.length <= 1 && semiCols.length > 1) {
+    return ';';
+  }
+  return ',';
+}
+
+function parseStrictNumber(raw: string | undefined, delimiter: ',' | ';'): number {
+  if (!raw || !raw.trim()) return 0;
+  let cleaned = raw.replace(/[%\s]/g, '');
+  if (delimiter === ';' && /^-?\d+,\d+$/.test(cleaned)) {
+    cleaned = cleaned.replace(',', '.');
+  } else {
+    cleaned = cleaned.replace(/,/g, '');
+  }
   const n = Number(cleaned);
-  return Number.isFinite(n) ? n : 0;
+  if (!Number.isFinite(n)) {
+    throw new Error('Invalid GSC CSV: non-finite numeric value in metrics column.');
+  }
+  return n;
 }
 
 export function parseGscCsv(csvContent: string): SearchQueryRow[] {
-  const lines = csvContent
+  const normalizedContent = csvContent.replace(/^\uFEFF/, '');
+  const lines = normalizedContent
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
@@ -56,10 +82,9 @@ export function parseGscCsv(csvContent: string): SearchQueryRow[] {
     return [];
   }
 
-  const headers = parseCsvLine(lines[0]).map((h) => h.toLowerCase());
-  const queryIdx = headers.findIndex((h) =>
-    ['query', 'top queries', 'keyword', 'search query'].includes(h)
-  );
+  const delimiter = detectCsvDelimiter(lines[0]);
+  const headers = parseCsvLine(lines[0], delimiter).map((h) => h.toLowerCase());
+  const queryIdx = headers.findIndex((h) => QUERY_HEADER_NAMES.has(h));
   const pageIdx = headers.findIndex((h) => ['page', 'url', 'landing page'].includes(h));
   const clicksIdx = headers.findIndex((h) => h === 'clicks');
   const impIdx = headers.findIndex((h) => h === 'impressions');
@@ -67,25 +92,33 @@ export function parseGscCsv(csvContent: string): SearchQueryRow[] {
   const posIdx = headers.findIndex((h) => h === 'position' || h === 'avg position');
 
   if (queryIdx === -1) {
-    throw new Error(
-      `GSC CSV is missing a query column (found headers: ${headers.join(', ')}).`
-    );
+    throw new Error("Invalid GSC CSV: required 'query' column header not found.");
   }
 
   const rows: SearchQueryRow[] = [];
   for (let i = 1; i < lines.length; i += 1) {
-    const cols = parseCsvLine(lines[i]);
+    const cols = parseCsvLine(lines[i], delimiter);
     const query = cols[queryIdx]?.trim();
     if (!query) continue;
 
-    const clicks = clicksIdx >= 0 ? parseNumber(cols[clicksIdx]) : 0;
-    const impressions = impIdx >= 0 ? parseNumber(cols[impIdx]) : 0;
+    const clicks = clicksIdx >= 0 ? parseStrictNumber(cols[clicksIdx], delimiter) : 0;
+    const impressions = impIdx >= 0 ? parseStrictNumber(cols[impIdx], delimiter) : 0;
     const rawCtr = ctrIdx >= 0 ? cols[ctrIdx] : undefined;
-    let ctr = rawCtr ? parseNumber(rawCtr) : impressions > 0 ? clicks / impressions : 0;
-    if (rawCtr?.includes('%') || ctr > 1) {
-      ctr = ctr / 100;
+    let ctr: number;
+    if (rawCtr && rawCtr.trim()) {
+      ctr = parseStrictNumber(rawCtr, delimiter);
+      if (rawCtr.includes('%') || ctr > 1) {
+        ctr = ctr / 100;
+      }
+    } else {
+      ctr = impressions > 0 ? clicks / impressions : 0;
     }
-    const position = posIdx >= 0 ? parseNumber(cols[posIdx]) : 0;
+    if (!Number.isFinite(ctr)) {
+      throw new Error('Invalid GSC CSV: non-finite numeric value in metrics column.');
+    }
+    ctr = Math.min(1, Math.max(0, ctr));
+
+    const position = posIdx >= 0 ? parseStrictNumber(cols[posIdx], delimiter) : 0;
     const page = pageIdx >= 0 && cols[pageIdx] ? cols[pageIdx] : undefined;
 
     rows.push({

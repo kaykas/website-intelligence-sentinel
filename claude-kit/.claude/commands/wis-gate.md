@@ -3,5 +3,6 @@ Run the fail-closed WIS anti-AI copy and design-tells gate on modified files or 
 Steps:
 1. Invoke `wis_gate` via MCP (or run `npx --no-install wis gate --json`).
 2. If any copy or design findings fire, list exact file paths, line numbers, rule codes, and fixes.
-3. Rewrite flagged copy into plain, active human prose and replace flagged visual patterns with clean semantic markup and solid styling.
-4. Re-run `wis_gate` until it reports `pass: true` with zero findings.
+3. For Markdown or text prose files (`.md`, `.mdx`, `.txt`), you may optionally run `npx --no-install wis gate --fix` to scrub plain prose copy tells safely (`--fix` never rewrites `.tsx`, `.jsx`, `.html`, `.css`, code blocks, YAML frontmatter, URLs, or HTML attributes).
+4. Rewrite any remaining flagged copy into plain, active human prose and replace flagged visual patterns in markup/CSS with clean semantic elements and solid styling.
+5. Re-run `wis_gate` until it reports `pass: true` with zero findings.
