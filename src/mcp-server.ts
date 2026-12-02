@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import { isPathInsideRoot, loadConfig } from './config.js';
+import { loadConfig } from './config.js';
+import { isPathInsideRoot } from './safe-fs.js';
 import { createConnectors } from './connectors/index.js';
 import { getLedgerPath, readReceipts } from './contracts.js';
 import { auditAeoSubstrate, initAeoSubstrate } from './protocols/aeo-geo.js';
@@ -12,6 +13,9 @@ import { validateVerifyTargetUrl, verifyLiveSite } from './protocols/verify.js';
 import { WIS_VERSION } from './version.js';
 
 export const MAX_MCP_MESSAGE_BYTES = 4 * 1024 * 1024; // 4 MB
+
+// Newest first. A tools-only stdio server behaves identically across these revisions.
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const;
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -31,18 +35,38 @@ export interface JsonRpcResponse {
   };
 }
 
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
+}
+
+export interface McpToolResult {
+  content: Array<{ type: 'text'; text: string }>;
+  isError?: boolean;
 }
 
 const ACCESS_DENIED_MESSAGE = 'Access denied: path must remain inside the project root.';
 
-function accessDeniedResult(): { content: Array<{ type: 'text'; text: string }>; isError: true } {
+function accessDeniedResult(): McpToolResult {
   return {
     isError: true,
     content: [{ type: 'text', text: ACCESS_DENIED_MESSAGE }],
+  };
+}
+
+function toolErrorResult(message: string): McpToolResult {
+  return {
+    isError: true,
+    content: [{ type: 'text', text: message }],
   };
 }
 
@@ -72,6 +96,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
       },
     },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'wis_topics',
@@ -85,7 +110,11 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: 'string',
           description: 'Optional path to Google Search Console CSV export inside the project root.',
         },
-        limit: { type: 'number', description: 'Maximum number of opportunities to return.' },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Maximum number of open opportunities to return (positive integer).',
+        },
         markPublished: {
           type: 'array',
           items: { type: 'string' },
@@ -98,6 +127,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
       },
     },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'wis_gate',
@@ -121,6 +151,12 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
       },
     },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
   },
   {
     name: 'wis_aeo_check',
@@ -132,6 +168,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         dir: { type: 'string', description: 'Path to site repository root.' },
       },
     },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'wis_aeo_init',
@@ -159,6 +196,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
       },
     },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'wis_verify',
@@ -175,9 +213,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           description: 'List of routes to smoke-test (defaults to config.routes).',
         },
         dir: { type: 'string', description: 'Site root directory for recording the receipt.' },
-        record: { type: 'boolean', description: 'Append LaneResultV1 receipt to .wis/receipts.jsonl.' },
+        record: {
+          type: 'boolean',
+          description: 'Append LaneResultV1 receipt to .wis/receipts.jsonl (default false).',
+        },
       },
     },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   {
     name: 'wis_dashboard',
@@ -189,7 +231,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         dir: { type: 'string', description: 'Path to site repository root.' },
         outPath: {
           type: 'string',
-          description: 'Output HTML file path inside the project root (defaults to <dir>/wis-dashboard.html).',
+          description:
+            'Output .html file path inside the project root (defaults to <dir>/wis-dashboard.html).',
         },
         gscCsvPath: {
           type: 'string',
@@ -197,6 +240,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
       },
     },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
 ];
 
@@ -205,11 +249,33 @@ export interface McpHandlerOptions {
   fetchImpl?: typeof fetch;
 }
 
+const MCP_TOOL_NAMES = new Set(MCP_TOOLS.map((tool) => tool.name));
+
+/**
+ * Runs one MCP tool. Unknown tool names raise a JSON-RPC -32602 protocol
+ * error; failures inside a known tool come back as `isError: true` results so
+ * the calling model can read the message and correct its arguments.
+ */
 export async function handleMcpToolCall(
   name: string,
   args: Record<string, unknown>,
   options: McpHandlerOptions = {}
-): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
+): Promise<McpToolResult> {
+  if (!MCP_TOOL_NAMES.has(name)) {
+    throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32602 });
+  }
+  try {
+    return await runMcpTool(name, args, options);
+  } catch (err) {
+    return toolErrorResult(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function runMcpTool(
+  name: string,
+  args: Record<string, unknown>,
+  options: McpHandlerOptions
+): Promise<McpToolResult> {
   const mcpRoot = path.resolve(options.defaultDir ?? process.cwd());
 
   const requestedDir =
@@ -239,6 +305,14 @@ export async function handleMcpToolCall(
         csvPath = containedCsv;
       }
 
+      let limit: number | undefined;
+      if (args.limit !== undefined && args.limit !== null) {
+        if (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1) {
+          return toolErrorResult('Invalid argument: limit must be a positive integer.');
+        }
+        limit = args.limit;
+      }
+
       const markPublished = Array.isArray(args.markPublished)
         ? args.markPublished.filter((s): s is string => typeof s === 'string')
         : undefined;
@@ -254,7 +328,7 @@ export async function handleMcpToolCall(
       });
       const report = discoverTopicOpportunities(rootDir, config, {
         queries,
-        limit: typeof args.limit === 'number' ? args.limit : undefined,
+        limit,
         markPublished,
         markDismissed,
       });
@@ -286,6 +360,7 @@ export async function handleMcpToolCall(
         maxUppercaseRules: config.qualityGates.maxUppercaseRules,
         ignorePaths: config.qualityGates.ignorePaths,
         baseDir,
+        containRoot: mcpRoot,
       });
       return {
         content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
@@ -377,6 +452,10 @@ export async function handleMcpToolCall(
         if (!containedOut) {
           return accessDeniedResult();
         }
+        if (!/\.html?$/i.test(containedOut)) {
+          // Stops a mistyped outPath from replacing source or config files with dashboard HTML
+          return toolErrorResult('Invalid argument: outPath must end in .html or .htm.');
+        }
         outPath = containedOut;
       } else {
         outPath = path.join(baseDir, 'wis-dashboard.html');
@@ -400,6 +479,7 @@ export async function handleMcpToolCall(
         maxUppercaseRules: config.qualityGates.maxUppercaseRules,
         ignorePaths: config.qualityGates.ignorePaths,
         baseDir: rootDir,
+        containRoot: mcpRoot,
       });
       const receipts = readReceipts(getLedgerPath(rootDir, config.stateDir));
 
@@ -436,29 +516,74 @@ export async function handleMcpToolCall(
     }
 
     default:
-      throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32601 });
+      throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32602 });
   }
+}
+
+function negotiateProtocolVersion(requested: unknown): string {
+  const supported: readonly string[] = MCP_SUPPORTED_PROTOCOL_VERSIONS;
+  if (typeof requested === 'string' && supported.includes(requested)) {
+    return requested;
+  }
+  return supported[0];
+}
+
+function invalidRequest(id: string | number | null, detail: string): JsonRpcResponse {
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: { code: -32600, message: `Invalid Request: ${detail}` },
+  };
 }
 
 export async function handleJsonRpcMessage(
   msg: JsonRpcRequest,
   options: McpHandlerOptions = {}
 ): Promise<JsonRpcResponse | null> {
-  // Notifications carry no id and expect no reply
-  if (msg.id === undefined) {
-    return null;
+  // Parsed JSON can be any value (null, a number, a string), so validate the envelope first
+  const raw = msg as unknown;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return invalidRequest(null, 'message must be a JSON object.');
+  }
+  const envelope = raw as Record<string, unknown>;
+  const hasId = Object.prototype.hasOwnProperty.call(envelope, 'id');
+  const rawId = envelope.id;
+  const idIsValid = rawId === null || typeof rawId === 'string' || typeof rawId === 'number';
+
+  if (typeof envelope.method !== 'string') {
+    // A reply to a server-initiated request (this server sends none): nothing to answer
+    if (hasId && ('result' in envelope || 'error' in envelope)) {
+      return null;
+    }
+    return invalidRequest(
+      hasId && idIsValid ? (rawId as string | number | null) : null,
+      'method must be a string.'
+    );
   }
 
-  const id = msg.id ?? null;
+  // Notifications carry no id and expect no reply
+  if (!hasId) {
+    return null;
+  }
+  if (!idIsValid) {
+    return invalidRequest(null, 'id must be a string, number, or null.');
+  }
+
+  const id = rawId as string | number | null;
+  const method = envelope.method;
+  const params =
+    envelope.params && typeof envelope.params === 'object' && !Array.isArray(envelope.params)
+      ? (envelope.params as Record<string, unknown>)
+      : {};
 
   try {
-    switch (msg.method) {
+    switch (method) {
       case 'initialize':
         return {
           jsonrpc: '2.0',
           id,
           result: {
-            protocolVersion: '2024-11-05',
+            protocolVersion: negotiateProtocolVersion(params.protocolVersion),
             capabilities: {
               tools: { listChanged: false },
             },
@@ -482,7 +607,6 @@ export async function handleJsonRpcMessage(
         };
 
       case 'tools/call': {
-        const params = msg.params ?? {};
         const toolName = typeof params.name === 'string' ? params.name : '';
         const toolArgs =
           params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
@@ -505,7 +629,7 @@ export async function handleJsonRpcMessage(
         return {
           jsonrpc: '2.0',
           id,
-          error: { code: -32601, message: `Method not found: ${msg.method}` },
+          error: { code: -32601, message: `Method not found: ${method}` },
         };
     }
   } catch (err) {
@@ -524,6 +648,28 @@ export async function handleJsonRpcMessage(
   }
 }
 
+/**
+ * Handles one decoded JSON-RPC payload: a single message or a batch array.
+ * Returns the reply to write (object or array), or null when nothing is owed.
+ */
+export async function handleJsonRpcPayload(
+  payload: unknown,
+  options: McpHandlerOptions = {}
+): Promise<JsonRpcResponse | JsonRpcResponse[] | null> {
+  if (!Array.isArray(payload)) {
+    return handleJsonRpcMessage(payload as JsonRpcRequest, options);
+  }
+  if (payload.length === 0) {
+    return invalidRequest(null, 'batch must not be empty.');
+  }
+  const replies: JsonRpcResponse[] = [];
+  for (const entry of payload) {
+    const reply = await handleJsonRpcMessage(entry as JsonRpcRequest, options);
+    if (reply) replies.push(reply);
+  }
+  return replies.length > 0 ? replies : null;
+}
+
 export function startMcpStdioServer(
   options: McpHandlerOptions & { input?: Readable; output?: Writable; maxMessageBytes?: number } = {}
 ): Promise<void> {
@@ -535,7 +681,7 @@ export function startMcpStdioServer(
     let buffer = Buffer.alloc(0);
     let useContentLength = false;
 
-    const writeResponse = (response: JsonRpcResponse): void => {
+    const writeResponse = (response: JsonRpcResponse | JsonRpcResponse[]): void => {
       const payload = JSON.stringify(response);
       if (useContentLength) {
         const len = Buffer.byteLength(payload, 'utf8');
@@ -548,9 +694,9 @@ export function startMcpStdioServer(
     const dispatchRaw = async (rawJson: string): Promise<void> => {
       const trimmed = rawJson.trim();
       if (!trimmed) return;
-      let parsed: JsonRpcRequest;
+      let parsed: unknown;
       try {
-        parsed = JSON.parse(trimmed) as JsonRpcRequest;
+        parsed = JSON.parse(trimmed) as unknown;
       } catch {
         writeResponse({
           jsonrpc: '2.0',
@@ -559,15 +705,40 @@ export function startMcpStdioServer(
         });
         return;
       }
-      const reply = await handleJsonRpcMessage(parsed, options);
+      let reply: JsonRpcResponse | JsonRpcResponse[] | null;
+      try {
+        reply = await handleJsonRpcPayload(parsed, options);
+      } catch (err) {
+        // Last-resort guard: one bad message must never stall or crash the serial queue
+        reply = {
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32603,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
       if (reply) {
         writeResponse(reply);
       }
     };
 
     let processing = Promise.resolve();
+    // True while the remainder of an oversized newline-delimited message is still arriving
+    let discardingOversizedLine = false;
 
     const drainBuffer = (): void => {
+      if (discardingOversizedLine) {
+        const resumeIdx = buffer.indexOf(10);
+        if (resumeIdx === -1) {
+          buffer = Buffer.alloc(0);
+          return;
+        }
+        buffer = buffer.subarray(resumeIdx + 1);
+        discardingOversizedLine = false;
+      }
+
       while (buffer.length > 0) {
         // Trim leading CR/LF whitespace between frames
         let wsIdx = 0;
@@ -623,6 +794,7 @@ export function startMcpStdioServer(
           if (nlIdx === -1) {
             if (buffer.length > maxMessageBytes) {
               buffer = Buffer.alloc(0);
+              discardingOversizedLine = true;
               writeResponse({
                 jsonrpc: '2.0',
                 id: null,
@@ -660,7 +832,7 @@ export function startMcpStdioServer(
     });
 
     input.on('end', () => {
-      if (buffer.length > 0 && buffer.length <= maxMessageBytes) {
+      if (!discardingOversizedLine && buffer.length > 0 && buffer.length <= maxMessageBytes) {
         const tail = buffer.toString('utf8');
         buffer = Buffer.alloc(0);
         processing = processing.then(() => dispatchRaw(tail));

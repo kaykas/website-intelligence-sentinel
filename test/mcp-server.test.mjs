@@ -172,7 +172,8 @@ test('MCP stdio server handles initialize, tools/list, and all 7 tools/call requ
       name: 'wis_nonexistent',
       arguments: {},
     });
-    assert.equal(badTool.error.code, -32601);
+    // MCP spec: unknown tool names are an Invalid params (-32602) protocol error
+    assert.equal(badTool.error.code, -32602);
   } finally {
     await client.close();
     server.close();

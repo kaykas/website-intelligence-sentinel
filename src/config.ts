@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isPathInsideRoot } from './safe-fs.js';
 
 export type SearchConsoleProvider = 'mock' | 'gsc';
 export type AnalyticsProvider = 'mock' | 'ga4' | 'clarity';
@@ -64,6 +65,23 @@ export const DEFAULT_CITE_CRAWLERS = [
   'Applebot',
 ];
 
+// Dependency folders, VCS metadata, local WIS state, and framework build output
+export const DEFAULT_GATE_IGNORE_PATHS = [
+  'node_modules',
+  'dist',
+  '.next',
+  '.git',
+  '.wis',
+  'build',
+  '.svelte-kit',
+  '.astro',
+  '.nuxt',
+  '.output',
+  '.vercel',
+  '.cache',
+  'coverage',
+];
+
 export interface StarterConfigOptions {
   siteName?: string;
   siteUrl?: string;
@@ -73,44 +91,7 @@ export interface StarterConfigOptions {
   routes?: string[];
 }
 
-function safeRealpath(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  const trailing: string[] = [];
-  let current = resolved;
-  while (!fs.existsSync(current)) {
-    const parent = path.dirname(current);
-    if (parent === current) return resolved;
-    trailing.unshift(path.basename(current));
-    current = parent;
-  }
-  try {
-    const realBase = fs.realpathSync(current);
-    return trailing.length > 0 ? path.join(realBase, ...trailing) : realBase;
-  } catch {
-    return resolved;
-  }
-}
-
-export function isPathInsideRoot(rootDir: string, candidatePath: string): boolean {
-  const resolvedRoot = path.resolve(rootDir);
-  const resolvedTarget = path.resolve(resolvedRoot, candidatePath);
-  const rel = path.relative(resolvedRoot, resolvedTarget);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    return false;
-  }
-
-  // Also check canonical realpath containment when root exists on disk
-  if (fs.existsSync(resolvedRoot)) {
-    const realRoot = safeRealpath(resolvedRoot);
-    const realTarget = safeRealpath(resolvedTarget);
-    const realRel = path.relative(realRoot, realTarget);
-    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
-      return false;
-    }
-  }
-
-  return true;
-}
+export { isPathInsideRoot } from './safe-fs.js';
 
 function validateContainedConfigPath(
   value: string,
@@ -177,9 +158,30 @@ export function createStarterConfig(options: StarterConfigOptions = {}): WisConf
       copyEnabled: true,
       designEnabled: true,
       maxUppercaseRules: 2,
-      ignorePaths: ['node_modules', 'dist', '.next', '.git', '.wis', 'build'],
+      ignorePaths: [...DEFAULT_GATE_IGNORE_PATHS],
     },
   };
+}
+
+/** Returns an error message when a site URL is unusable, or null when it is a clean http(s) URL. */
+export function describeSiteUrlProblem(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!/^https?:\/\/.+/i.test(trimmed) || /\s/.test(trimmed)) {
+    return 'siteUrl must be a valid http(s) URL.';
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return 'siteUrl must be a valid http(s) URL.';
+  }
+  if (parsed.username || parsed.password) {
+    return 'siteUrl must not embed credentials (user:pass@host).';
+  }
+  if (parsed.search || parsed.hash) {
+    return 'siteUrl must not include a query string or fragment.';
+  }
+  return null;
 }
 
 export function normalizeSiteUrl(raw: string): string {
@@ -215,8 +217,11 @@ export function validateConfig(raw: unknown, rootDir?: string): ConfigValidation
   if (typeof obj.siteName !== 'string' || obj.siteName.trim().length === 0) {
     errors.push('siteName must be a non-empty string.');
   }
-  if (typeof obj.siteUrl !== 'string' || !/^https?:\/\/.+/i.test(obj.siteUrl.trim())) {
+  if (typeof obj.siteUrl !== 'string') {
     errors.push('siteUrl must be a valid http(s) URL.');
+  } else {
+    const siteUrlProblem = describeSiteUrlProblem(obj.siteUrl);
+    if (siteUrlProblem) errors.push(siteUrlProblem);
   }
   if (obj.description !== undefined && typeof obj.description !== 'string') {
     errors.push('description must be a string.');
@@ -428,6 +433,12 @@ export function loadConfig(rootDir: string, explicitConfigPath?: string): Loaded
     : path.join(resolvedRoot, 'wis.config.json');
 
   if (fs.existsSync(candidate)) {
+    // A config symlink that leaves its own directory tree could feed parse errors from another file
+    if (!isPathInsideRoot(path.dirname(candidate), candidate)) {
+      throw new Error(
+        `Invalid wis.config.json (${candidate}): the config file must not be a symbolic link that leaves the project root.`
+      );
+    }
     const rawText = fs.readFileSync(candidate, 'utf8');
     let parsed: unknown;
     try {

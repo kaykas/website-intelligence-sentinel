@@ -1,11 +1,14 @@
+import { connectorFetch, type ConnectorHttpOptions } from './http.js';
 import type { AnalyticsConnector, AnalyticsSummary, ConnectorHealth } from './types.js';
 
 export class Ga4Connector implements AnalyticsConnector {
   readonly id = 'ga4';
   private readonly env: NodeJS.ProcessEnv;
+  private readonly http: ConnectorHttpOptions;
 
-  constructor(env: NodeJS.ProcessEnv = process.env) {
+  constructor(env: NodeJS.ProcessEnv = process.env, http: ConnectorHttpOptions = {}) {
     this.env = env;
+    this.http = http;
   }
 
   status(): ConnectorHealth {
@@ -39,7 +42,8 @@ export class Ga4Connector implements AnalyticsConnector {
     const propertyId = this.env.WIS_GA4_PROPERTY_ID!.trim();
     const token = this.env.WIS_GA4_ACCESS_TOKEN!.trim();
 
-    const response = await fetch(
+    const response = await connectorFetch(
+      'GA4 Data API',
       `https://analyticsdata.googleapis.com/v1beta/properties/${encodeURIComponent(propertyId)}:runReport`,
       {
         method: 'POST',
@@ -53,7 +57,8 @@ export class Ga4Connector implements AnalyticsConnector {
           metrics: [{ name: 'sessions' }, { name: 'bounceRate' }],
           limit: 25,
         }),
-      }
+      },
+      this.http
     );
 
     if (!response.ok) {

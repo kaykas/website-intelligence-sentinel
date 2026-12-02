@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WisConfig } from '../config.js';
+import { resolveRealPath } from '../safe-fs.js';
 
 export type FindingSeverity = 'error' | 'warning' | 'info';
 
@@ -25,6 +26,8 @@ export interface PageSeoInventory {
   internalLinks: string[];
   brokenLocalLinks: string[];
   jsonLdTypes: string[];
+  /** True when the page opts out of indexing (robots meta tag, frontmatter, or framework metadata). */
+  noindex?: boolean;
 }
 
 export interface SeoAuditReport {
@@ -73,6 +76,8 @@ function isMinifiedText(text: string): boolean {
 }
 
 interface WalkState {
+  /** Canonical project root; entries that resolve outside it through symlinks are skipped. */
+  realRoot: string;
   ignorePaths: string[];
   seenRealDirs: Set<string>;
   seenRealFiles: Set<string>;
@@ -90,6 +95,11 @@ function safeRealpathAndStat(targetPath: string): { real: string; stat: fs.Stats
   }
 }
 
+function isRealPathInside(realRoot: string, real: string): boolean {
+  const rel = path.relative(realRoot, real);
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 function walkDirectorySafe(
   dir: string,
   state: WalkState,
@@ -98,6 +108,7 @@ function walkDirectorySafe(
 ): void {
   const dirInfo = safeRealpathAndStat(dir);
   if (!dirInfo || !dirInfo.stat.isDirectory()) return;
+  if (!isRealPathInside(state.realRoot, dirInfo.real)) return;
   if (state.seenRealDirs.has(dirInfo.real)) return;
   state.seenRealDirs.add(dirInfo.real);
 
@@ -113,6 +124,7 @@ function walkDirectorySafe(
     const full = path.join(dir, entry.name);
     const info = safeRealpathAndStat(full);
     if (!info) continue;
+    if (!isRealPathInside(state.realRoot, info.real)) continue;
 
     if (info.stat.isDirectory()) {
       if (skipDirNames.has(entry.name)) continue;
@@ -125,7 +137,41 @@ function walkDirectorySafe(
   }
 }
 
-function isFrameworkPageFile(relPosix: string, ext: string): boolean {
+const SVELTEKIT_MARKER_RE = /^\+(?:page|layout|server|error)(?:[.@]|$)/;
+
+/**
+ * A `routes/` folder alone does not prove SvelteKit (React Router, TanStack
+ * Router, and Express projects use the same name), so look for a Svelte config
+ * file or a `+page` / `+layout` file before applying `+page`-only discovery.
+ */
+function detectSvelteKitProject(resolvedRoot: string): boolean {
+  for (const name of ['svelte.config.js', 'svelte.config.ts', 'svelte.config.mjs', 'svelte.config.cjs']) {
+    if (fs.existsSync(path.join(resolvedRoot, name))) return true;
+  }
+  for (const routesDir of [path.join(resolvedRoot, 'src', 'routes'), path.join(resolvedRoot, 'routes')]) {
+    const pending: Array<{ dir: string; depth: number }> = [{ dir: routesDir, depth: 0 }];
+    let inspected = 0;
+    while (pending.length > 0 && inspected < 400) {
+      const { dir, depth } = pending.shift() as { dir: string; depth: number };
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        inspected += 1;
+        if (entry.isFile() && SVELTEKIT_MARKER_RE.test(entry.name)) return true;
+        if (entry.isDirectory() && depth < 3 && !entry.name.startsWith('.')) {
+          pending.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isFrameworkPageFile(relPosix: string, ext: string, svelteKit = true): boolean {
   const segments = relPosix.split('/');
   const filename = segments[segments.length - 1] ?? '';
   const baseName = filename.slice(0, filename.length - ext.length);
@@ -142,12 +188,13 @@ function isFrameworkPageFile(relPosix: string, ext: string): boolean {
 
   // SvelteKit routes: src/routes/**/+page.{svelte,svx,md} or routes/**/+page.{svelte,svx,md}
   const inSvelteRoutes =
-    segments[0] === 'routes' || (segments[0] === 'src' && segments[1] === 'routes');
+    svelteKit && (segments[0] === 'routes' || (segments[0] === 'src' && segments[1] === 'routes'));
   if (inSvelteRoutes) {
     if (segments.includes('api') || segments.some((s) => NON_PAGE_DIRS.has(s))) {
       return false;
     }
-    return baseName === '+page' && SVELTEKIT_PAGE_EXTENSIONS.has(ext);
+    // +page.svelte, plus layout-reset variants such as +page@.svelte and +page@(app).svelte
+    return /^\+page(?:@.*)?$/.test(baseName) && SVELTEKIT_PAGE_EXTENSIONS.has(ext);
   }
 
   // Next.js Pages Router & Astro pages: pages/** or src/pages/**
@@ -184,7 +231,9 @@ function isFrameworkPageFile(relPosix: string, ext: string): boolean {
 
 export function discoverSitePageFiles(rootDir: string, config: WisConfig): string[] {
   const resolvedRoot = path.resolve(rootDir);
+  const realRoot = resolveRealPath(resolvedRoot);
   const state: WalkState = {
+    realRoot,
     ignorePaths: config.qualityGates.ignorePaths,
     seenRealDirs: new Set<string>(),
     seenRealFiles: new Set<string>(),
@@ -200,11 +249,12 @@ export function discoverSitePageFiles(rootDir: string, config: WisConfig): strin
   const hasSvelteRoutesDir =
     fs.existsSync(path.join(resolvedRoot, 'routes')) ||
     fs.existsSync(path.join(resolvedRoot, 'src', 'routes'));
+  const svelteKit = hasSvelteRoutesDir && detectSvelteKitProject(resolvedRoot);
 
   const addIfEligible = (absFile: string): void => {
     const ext = path.extname(absFile).toLowerCase();
     const relPosix = path.relative(resolvedRoot, absFile).split(path.sep).join('/');
-    if (!isFrameworkPageFile(relPosix, ext)) return;
+    if (!isFrameworkPageFile(relPosix, ext, svelteKit)) return;
 
     // If a repo uses Next.js src/app, Astro/Next src/pages, or SvelteKit src/routes, avoid treating loose helper TSX/JSX in src/ root as pages
     if ((hasAppDir || hasPagesDir || hasSvelteRoutesDir) && relPosix.startsWith('src/')) {
@@ -231,6 +281,7 @@ export function discoverSitePageFiles(rootDir: string, config: WisConfig): strin
   // Fallback: recursively discover HTML files under rootDir if no contentDirs yielded pages
   if (state.collected.length === 0 && fs.existsSync(resolvedRoot)) {
     const fallbackState: WalkState = {
+      realRoot,
       ignorePaths: config.qualityGates.ignorePaths,
       seenRealDirs: new Set<string>(),
       seenRealFiles: state.seenRealFiles,
@@ -278,7 +329,7 @@ export function inferRouteFromFile(filePath: string, rootDir: string, config: Wi
   // Strip Next.js and SvelteKit route group segments like (marketing)/
   stripped = stripped.replace(/(^|\/)\([^/]+\)(?=\/|$)/g, '$1').replace(/^\/+/, '');
   stripped = stripped.replace(/\.(html|htm|tsx|jsx|mdx|md|astro|svelte|svx)$/i, '');
-  stripped = stripped.replace(/(^|\/)(index|page|\+page)$/i, '$1');
+  stripped = stripped.replace(/(^|\/)(index|page|\+page(?:@[^/]*)?)$/i, '$1');
   stripped = stripped.replace(/\/+$/, '');
   return stripped ? `/${stripped}` : '/';
 }
@@ -425,6 +476,147 @@ function extractJsonLdTypes(text: string): string[] {
   return types;
 }
 
+function detectNoindex(text: string, frontmatter: Record<string, string>): boolean {
+  const metaRe = /<meta\b([^>]{1,500})>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = metaRe.exec(text)) !== null) {
+    const attrs = parseTagAttributes(match[1]);
+    const name = attrs.name?.toLowerCase();
+    if ((name === 'robots' || name === 'googlebot') && /\bnoindex\b/i.test(attrs.content ?? '')) {
+      return true;
+    }
+  }
+  if (/\bnoindex\b/i.test(frontmatter.robots ?? '') || frontmatter.noindex === 'true') {
+    return true;
+  }
+  // Next.js metadata: robots: { index: false } or robots: 'noindex, nofollow'
+  if (/\brobots\s*:\s*\{[^{}]{0,200}\bindex\s*:\s*false\b/.test(text)) return true;
+  if (/\brobots\s*:\s*["'`][^"'`\n]{0,80}\bnoindex\b/i.test(text)) return true;
+  return false;
+}
+
+/** True for static error pages such as `/404` and `/500`, which never belong in an index. */
+export function isErrorPageRoute(route: string): boolean {
+  const segments = route.split('/').filter(Boolean);
+  const last = segments[segments.length - 1] ?? '';
+  return last === '404' || last === '500';
+}
+
+/**
+ * True for routes that map to exactly one URL. Dynamic templates (`/blog/[slug]`)
+ * and parallel/private segments (`@modal`, `_partials`) are not concrete.
+ */
+export function isConcreteRoute(route: string): boolean {
+  if (/[[\]*]/.test(route)) return false;
+  const segments = route.split('/').filter(Boolean);
+  return !segments.some(
+    (seg) => seg.startsWith('@') || seg.startsWith('_') || seg.startsWith('(.')
+  );
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export type DynamicRouteMatcher = (pathname: string) => boolean;
+
+type RouteToken =
+  | { kind: 'static'; value: string }
+  | { kind: 'param'; pattern: RegExp | null }
+  | { kind: 'optional' }
+  | { kind: 'rest' };
+
+const MAX_DYNAMIC_ROUTE_SEGMENTS = 40;
+const MAX_HREF_SEGMENTS = 100;
+
+function tokenizeDynamicRoute(route: string): RouteToken[] | null {
+  const segments = route.split('/').filter(Boolean);
+  if (segments.length === 0 || segments.length > MAX_DYNAMIC_ROUTE_SEGMENTS) return null;
+
+  return segments.map((seg): RouteToken => {
+    if (/^\[{1,2}\.\.\.[^\]]+\]{1,2}$/.test(seg)) return { kind: 'rest' };
+    if (/^\[\[[^\]]+\]\]$/.test(seg)) return { kind: 'optional' };
+    if (!seg.includes('[')) return { kind: 'static', value: seg };
+    if (/^\[[^\]]+\]$/.test(seg)) return { kind: 'param', pattern: null };
+
+    // Mixed segment such as `post-[id]` or `[year]-[month]`
+    const parts = seg.split(/(\[[^\]]+\])/).filter(Boolean);
+    const paramCount = parts.filter((part) => part.startsWith('[')).length;
+    if (paramCount > 2) return { kind: 'param', pattern: null }; // keep per-segment matching cheap
+    let source = '';
+    let lastWasParam = false;
+    for (const part of parts) {
+      if (part.startsWith('[')) {
+        if (!lastWasParam) source += '[^/]+';
+        lastWasParam = true;
+      } else {
+        source += escapeRegExp(part);
+        lastWasParam = false;
+      }
+    }
+    try {
+      return { kind: 'param', pattern: new RegExp(`^${source}$`) };
+    } catch {
+      return { kind: 'param', pattern: null };
+    }
+  });
+}
+
+function matchRouteTokens(tokens: RouteToken[], hrefSegments: string[]): boolean {
+  const width = hrefSegments.length + 1;
+  const memo = new Int8Array((tokens.length + 1) * width); // 0 unknown, 1 match, -1 no match
+
+  const visit = (i: number, j: number): boolean => {
+    const key = i * width + j;
+    if (memo[key] !== 0) return memo[key] === 1;
+    let result = false;
+    if (i === tokens.length) {
+      result = j === hrefSegments.length;
+    } else {
+      const token = tokens[i];
+      if (token.kind === 'static') {
+        result = j < hrefSegments.length && hrefSegments[j] === token.value && visit(i + 1, j + 1);
+      } else if (token.kind === 'param') {
+        result =
+          j < hrefSegments.length &&
+          (token.pattern === null || token.pattern.test(hrefSegments[j])) &&
+          visit(i + 1, j + 1);
+      } else if (token.kind === 'optional') {
+        result = visit(i + 1, j) || (j < hrefSegments.length && visit(i + 1, j + 1));
+      } else {
+        for (let k = j; k <= hrefSegments.length && !result; k += 1) {
+          result = visit(i + 1, k);
+        }
+      }
+    }
+    memo[key] = result ? 1 : -1;
+    return result;
+  };
+
+  return visit(0, 0);
+}
+
+/**
+ * Turns framework dynamic routes (`/blog/[slug]`, `/docs/[...path]`, `/[[lang]]/about`)
+ * into pathname matchers so links to generated pages are not reported as broken.
+ * Matching walks path segments with a memo table, so cost is bounded by
+ * route segments x href segments regardless of how the route is written.
+ */
+export function buildDynamicRouteMatchers(routes: Iterable<string>): DynamicRouteMatcher[] {
+  const matchers: DynamicRouteMatcher[] = [];
+  for (const route of routes) {
+    if (!route.includes('[')) continue;
+    const tokens = tokenizeDynamicRoute(route);
+    if (!tokens) continue;
+    matchers.push((pathname: string): boolean => {
+      const hrefSegments = pathname.split('/').filter(Boolean);
+      if (hrefSegments.length > MAX_HREF_SEGMENTS) return false;
+      return matchRouteTokens(tokens, hrefSegments);
+    });
+  }
+  return matchers;
+}
+
 function isInternalCandidateHref(href: string | undefined): href is string {
   if (!href) return false;
   const trimmed = href.trim();
@@ -493,29 +685,51 @@ function extractInternalLinks(text: string, ext: string): string[] {
   return Array.from(new Set(links));
 }
 
+function staysInside(parentDir: string, candidate: string): boolean {
+  const rel = path.relative(parentDir, candidate);
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 function resolveLocalLinkExists(
   href: string,
   sourceFile: string,
   rootDir: string,
   publicDirAbs: string,
-  knownRoutes: Set<string>
+  knownRoutes: Set<string>,
+  dynamicMatchers: DynamicRouteMatcher[] = []
 ): boolean {
-  const cleanHref = href.split('#')[0].split('?')[0];
-  if (!cleanHref || cleanHref === '/') return knownRoutes.has('/') || true;
+  let cleanHref = href.split('#')[0].split('?')[0];
+  try {
+    // Hrefs are percent-encoded on the wire while routes come from file names
+    cleanHref = decodeURI(cleanHref);
+  } catch {
+    // Malformed escape sequence: compare the raw value
+  }
+  if (!cleanHref || cleanHref === '/') return true;
 
   if (cleanHref.startsWith('/')) {
-    const normalizedRoute = cleanHref.replace(/\.html$/i, '').replace(/\/+$/, '') || '/';
+    // /about/, /about.html, and /about/index.html all address the /about route
+    const normalizedRoute =
+      cleanHref
+        .replace(/\.html?$/i, '')
+        .replace(/\/index$/i, '')
+        .replace(/\/+$/, '') || '/';
     if (knownRoutes.has(normalizedRoute) || knownRoutes.has(cleanHref)) {
       return true;
     }
+    if (dynamicMatchers.some((matches) => matches(normalizedRoute))) {
+      return true;
+    }
     const pubCandidate = path.join(publicDirAbs, cleanHref.slice(1));
-    if (fs.existsSync(pubCandidate)) return true;
+    if (staysInside(publicDirAbs, pubCandidate) && fs.existsSync(pubCandidate)) return true;
     const rootCandidate = path.join(rootDir, cleanHref.slice(1));
-    if (fs.existsSync(rootCandidate)) return true;
+    if (staysInside(rootDir, rootCandidate) && fs.existsSync(rootCandidate)) return true;
     return false;
   }
 
   const relativeCandidate = path.resolve(path.dirname(sourceFile), cleanHref);
+  // `../` hrefs must not probe for files outside the project
+  if (!staysInside(rootDir, relativeCandidate)) return false;
   if (fs.existsSync(relativeCandidate)) return true;
   if (fs.existsSync(`${relativeCandidate}.html`)) return true;
   return false;
@@ -540,6 +754,15 @@ export function runSeoAudit(rootDir: string, config: WisConfig): SeoAuditReport 
     fileRoutes.set(file, route);
     knownRoutes.add(route);
   }
+
+  const dynamicMatchers = buildDynamicRouteMatchers(knownRoutes);
+  let siteOrigin: string | null = null;
+  try {
+    siteOrigin = new URL(config.siteUrl).origin;
+  } catch {
+    siteOrigin = null;
+  }
+  const crossOriginCanonicalFiles: string[] = [];
 
   const findings: SeoFinding[] = [];
   const pages: PageSeoInventory[] = [];
@@ -584,8 +807,10 @@ export function runSeoAudit(rootDir: string, config: WisConfig): SeoAuditReport 
     const jsonLdTypes = extractJsonLdTypes(text);
 
     const brokenLocalLinks = internalLinks.filter(
-      (href) => !resolveLocalLinkExists(href, file, resolvedRoot, publicDirAbs, knownRoutes)
+      (href) =>
+        !resolveLocalLinkExists(href, file, resolvedRoot, publicDirAbs, knownRoutes, dynamicMatchers)
     );
+    const noindex = detectNoindex(text, frontmatter);
 
     if (!title) {
       findings.push({
@@ -653,6 +878,12 @@ export function runSeoAudit(rootDir: string, config: WisConfig): SeoAuditReport 
         message: `Canonical tag "${canonical}" is relative rather than an absolute URL.`,
         action: `Use a full absolute canonical URL starting with ${config.siteUrl}.`,
       });
+    } else if (siteOrigin) {
+      try {
+        if (new URL(canonical).origin !== siteOrigin) crossOriginCanonicalFiles.push(relFile);
+      } catch {
+        // Unparseable canonical values are left to the live verify step
+      }
     }
 
     if (h1s.length === 0) {
@@ -710,6 +941,19 @@ export function runSeoAudit(rootDir: string, config: WisConfig): SeoAuditReport 
       internalLinks,
       brokenLocalLinks,
       jsonLdTypes,
+      noindex,
+    });
+  }
+
+  if (crossOriginCanonicalFiles.length > 0) {
+    // One aggregated finding: a wrong siteUrl would otherwise repeat this on every page
+    findings.push({
+      severity: 'warning',
+      code: 'canonical_origin_mismatch',
+      file: crossOriginCanonicalFiles[0],
+      message: `${crossOriginCanonicalFiles.length} page(s) declare a canonical URL on a different origin than siteUrl (${siteOrigin}).`,
+      action:
+        'Point canonicals at your own origin or correct siteUrl in wis.config.json; these pages are left out of sitemap.xml and llms.txt.',
     });
   }
 

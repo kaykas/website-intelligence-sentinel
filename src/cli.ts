@@ -2,10 +2,11 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createStarterConfig, loadConfig } from './config.js';
+import { createStarterConfig, describeSiteUrlProblem, loadConfig } from './config.js';
 import { createConnectors } from './connectors/index.js';
 import { appendReceipt, createLaneResult, getLedgerPath, readReceipts } from './contracts.js';
 import { startMcpStdioServer } from './mcp-server.js';
+import { writeTextFileSafe, type SafeWriteOptions } from './safe-fs.js';
 import { auditAeoSubstrate, initAeoSubstrate, writeSitemapXml } from './protocols/aeo-geo.js';
 import { writeDashboardHtml } from './protocols/dashboard.js';
 import {
@@ -23,25 +24,44 @@ const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 interface ParsedArgs {
   positionals: string[];
   flags: Record<string, string | boolean>;
+  errors: string[];
 }
+
+const VALUE_FLAGS = new Set([
+  'dir',
+  'config',
+  'name',
+  'url',
+  'gsc',
+  'limit',
+  'ledger',
+  'public',
+  'routes',
+  'out',
+  'complete',
+  'dismiss',
+]);
+
+const BOOLEAN_FLAGS = new Set([
+  'help',
+  'version',
+  'json',
+  'record',
+  'no-record',
+  'force',
+  'claude',
+  'fix',
+  'staged',
+  'copy-only',
+  'design-only',
+  'dry-run',
+  'with-sitemap',
+]);
 
 function parseCliArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
-  const valueFlags = new Set([
-    'dir',
-    'config',
-    'name',
-    'url',
-    'gsc',
-    'limit',
-    'ledger',
-    'public',
-    'routes',
-    'out',
-    'complete',
-    'dismiss',
-  ]);
+  const errors: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
@@ -51,16 +71,29 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     }
     if (token.startsWith('--')) {
       const eq = token.indexOf('=');
-      if (eq !== -1) {
-        flags[token.slice(2, eq)] = token.slice(eq + 1);
-      } else {
-        const key = token.slice(2);
-        if (valueFlags.has(key) && i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+      const key = eq !== -1 ? token.slice(2, eq) : token.slice(2);
+      if (VALUE_FLAGS.has(key)) {
+        if (eq !== -1) {
+          flags[key] = token.slice(eq + 1);
+        } else if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
           flags[key] = argv[i + 1];
           i += 1;
         } else {
+          errors.push(`Option --${key} requires a value.`);
+          continue;
+        }
+        if (typeof flags[key] === 'string' && !(flags[key] as string).trim()) {
+          errors.push(`Option --${key} requires a value.`);
+        }
+      } else if (BOOLEAN_FLAGS.has(key)) {
+        if (eq !== -1) {
+          errors.push(`Option --${key} does not take a value.`);
+        } else {
           flags[key] = true;
         }
+      } else {
+        // A typo such as --stagd must never silently widen or skip a fail-closed check
+        errors.push(`Unknown option: --${key}`);
       }
     } else if (token === '-h') {
       flags.help = true;
@@ -70,7 +103,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
       positionals.push(token);
     }
   }
-  return { positionals, flags };
+  return { positionals, flags, errors };
 }
 
 function getStringFlag(flags: Record<string, string | boolean>, key: string): string | undefined {
@@ -96,11 +129,11 @@ Usage:
 Commands:
   init       Create wis.config.json (add --claude to install Claude Code commands, CLAUDE.md, and .mcp.json)
   audit      Run technical SEO + AEO/GEO substrate audit on a local site repository
-  topics     Discover prioritized content and SEO topic opportunities (--gsc <csv>, --complete <slug>, --dismiss <slug>)
-  gate       Run fail-closed anti-AI copy gate (34+ tells) and design-tells gate (20 checks; supports --fix and --staged)
-  aeo-init   Generate public/llms.txt, public/llms-full.txt, and train-vs-cite robots.txt (add --with-sitemap for sitemap.xml)
+  topics     Discover prioritized content and SEO topic opportunities
+  gate       Run fail-closed anti-AI copy gate (34+ tells) and design-tells gate (20 checks)
+  aeo-init   Generate public/llms.txt, public/llms-full.txt, and train-vs-cite robots.txt
   sitemap    Generate public/sitemap.xml from discovered routes and canonical URLs
-  verify     Verify a live or preview URL and emit an honest LaneResultV1 receipt
+  verify     Verify a live or preview URL and record an honest LaneResultV1 receipt
   dashboard  Generate a self-contained static HTML dashboard (wis-dashboard.html)
   mcp        Start the JSON-RPC 2.0 stdio MCP server for Claude Code, Cursor, or Claude Desktop
 
@@ -108,10 +141,35 @@ Common options:
   --dir <path>      Target site directory (default: current directory)
   --config <path>   Explicit path to wis.config.json
   --json            Emit machine-readable JSON output
-  --record          Append a LaneResultV1 receipt to .wis/receipts.jsonl
+  --record          Append a LaneResultV1 receipt to .wis/receipts.jsonl (audit, topics, gate)
   --help, -h        Show help
   --version, -v     Show version
+
+Command options:
+  init       --name <site name> --url <site url> --claude --force
+  topics     --gsc <csv> --limit <n> --ledger <path> --complete <slug[,slug]> --dismiss <slug[,slug]>
+  gate       [paths...] --fix --staged --copy-only --design-only
+  aeo-init   --public <dir> --with-sitemap --force --dry-run
+  sitemap    --public <dir> --force --dry-run
+  verify     [url] --url <url> --routes </a,/b> --no-record
+  dashboard  --gsc <csv> --out <file.html>
+
+Exit codes: 0 success, 1 failed gate, failed verification, or runtime error, 2 usage error.
 `);
+}
+
+function parsePositiveIntFlag(raw: string | undefined, flagName: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/.test(raw) || Number(raw) < 1) {
+    throw new Error(`Option --${flagName} must be a positive integer.`);
+  }
+  return Number(raw);
+}
+
+// `wis init` files stay inside the target directory; in-project symlinks such as
+// CLAUDE.md -> AGENTS.md are honored, links that leave the directory are refused.
+function initWriteOptions(targetDir: string): SafeWriteOptions {
+  return { rootDir: targetDir, followSymlinksInsideRoot: true };
 }
 
 function ensureGitignoreEntries(
@@ -120,10 +178,10 @@ function ensureGitignoreEntries(
 ): 'created' | 'updated' | 'unchanged' {
   const gitignorePath = path.join(targetDir, '.gitignore');
   if (!fs.existsSync(gitignorePath)) {
-    fs.writeFileSync(
+    writeTextFileSafe(
       gitignorePath,
       `# WIS local state and generated dashboard\n${entries.join('\n')}\n`,
-      'utf8'
+      initWriteOptions(targetDir)
     );
     return 'created';
   }
@@ -146,7 +204,7 @@ function ensureGitignoreEntries(
 
   const sep = existing.length === 0 || existing.endsWith('\n') ? '' : '\n';
   const suffix = `${sep}\n# WIS local state and generated dashboard\n${missing.join('\n')}\n`;
-  fs.writeFileSync(gitignorePath, `${existing}${suffix}`, 'utf8');
+  writeTextFileSafe(gitignorePath, `${existing}${suffix}`, initWriteOptions(targetDir));
   return 'updated';
 }
 
@@ -158,16 +216,24 @@ function ensureMcpJsonWisEntry(targetDir: string, force: boolean): 'created' | '
   };
 
   if (!fs.existsSync(mcpJsonDest)) {
-    fs.writeFileSync(
+    writeTextFileSafe(
       mcpJsonDest,
       `${JSON.stringify({ mcpServers: { wis: wisEntry } }, null, 2)}\n`,
-      'utf8'
+      initWriteOptions(targetDir)
     );
     return 'created';
   }
 
+  let parsed: unknown;
+  let parsedOk = false;
   try {
-    const parsed = JSON.parse(fs.readFileSync(mcpJsonDest, 'utf8')) as unknown;
+    parsed = JSON.parse(fs.readFileSync(mcpJsonDest, 'utf8')) as unknown;
+    parsedOk = true;
+  } catch {
+    parsedOk = false;
+  }
+
+  if (parsedOk) {
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const rootObj = parsed as Record<string, unknown>;
       const serversObj =
@@ -188,20 +254,16 @@ function ensureMcpJsonWisEntry(targetDir: string, force: boolean): 'created' | '
           wis: wisEntry,
         },
       };
-      fs.writeFileSync(mcpJsonDest, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
+      writeTextFileSafe(mcpJsonDest, `${JSON.stringify(merged, null, 2)}\n`, initWriteOptions(targetDir));
       return 'updated';
-    }
-  } catch {
-    if (!force) {
-      return 'unchanged';
     }
   }
 
   if (force) {
-    fs.writeFileSync(
+    writeTextFileSafe(
       mcpJsonDest,
       `${JSON.stringify({ mcpServers: { wis: wisEntry } }, null, 2)}\n`,
-      'utf8'
+      initWriteOptions(targetDir)
     );
     return 'updated';
   }
@@ -226,7 +288,7 @@ function copyClaudeKit(targetDir: string, force: boolean): { created: string[]; 
       .replace(/Website Improvement System/g, 'Website Intelligence Sentinel')
       .trim();
     if (!fs.existsSync(claudeMdDest) || force) {
-      fs.writeFileSync(claudeMdDest, `${kitContent}\n`, 'utf8');
+      writeTextFileSafe(claudeMdDest, `${kitContent}\n`, initWriteOptions(targetDir));
       created.push('CLAUDE.md');
     } else {
       const existing = fs.readFileSync(claudeMdDest, 'utf8');
@@ -239,7 +301,7 @@ function copyClaudeKit(targetDir: string, force: boolean): { created: string[]; 
               : existing.endsWith('\n')
                 ? '\n'
                 : '\n\n';
-        fs.writeFileSync(claudeMdDest, `${existing}${sep}${kitContent}\n`, 'utf8');
+        writeTextFileSafe(claudeMdDest, `${existing}${sep}${kitContent}\n`, initWriteOptions(targetDir));
         updated.push('CLAUDE.md (appended WIS section)');
       }
     }
@@ -248,13 +310,12 @@ function copyClaudeKit(targetDir: string, force: boolean): { created: string[]; 
   const commandsSrcDir = path.join(kitRoot, '.claude', 'commands');
   const commandsDestDir = path.join(targetDir, '.claude', 'commands');
   if (fs.existsSync(commandsSrcDir)) {
-    fs.mkdirSync(commandsDestDir, { recursive: true });
     for (const file of fs.readdirSync(commandsSrcDir).sort()) {
       if (!file.endsWith('.md')) continue;
       const src = path.join(commandsSrcDir, file);
       const dest = path.join(commandsDestDir, file);
       if (!fs.existsSync(dest) || force) {
-        fs.copyFileSync(src, dest);
+        writeTextFileSafe(dest, fs.readFileSync(src, 'utf8'), initWriteOptions(targetDir));
         created.push(path.join('.claude', 'commands', file));
       }
     }
@@ -273,26 +334,45 @@ function copyClaudeKit(targetDir: string, force: boolean): { created: string[]; 
 function getGitStagedFiles(repoDir: string): string[] {
   let stdout: string;
   try {
-    stdout = execFileSync('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR'], {
-      cwd: repoDir,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    // --relative scopes the list to repoDir and prints paths relative to it (git otherwise
+    // prints paths relative to the repository top level), and -z disables the C-style
+    // quoting git applies to non-ASCII or special-character file names.
+    stdout = execFileSync(
+      'git',
+      ['diff', '--cached', '--name-only', '--diff-filter=ACMR', '--relative', '-z'],
+      {
+        cwd: repoDir,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        maxBuffer: 64 * 1024 * 1024,
+      }
+    );
   } catch {
     throw new Error('`wis gate --staged` requires a Git repository with `git` installed.');
   }
 
   return stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
+    .split('\0')
     .filter(Boolean)
     .map((rel) => path.resolve(repoDir, rel))
     .filter((abs) => fs.existsSync(abs));
 }
 
 export async function main(argv: string[]): Promise<number> {
-  const { positionals, flags } = parseCliArgs(argv);
+  const { positionals, flags, errors: usageErrors } = parseCliArgs(argv);
   const command = positionals[0];
+
+  if (usageErrors.length > 0) {
+    if (flags.json === true) {
+      console.error(JSON.stringify({ ok: false, error: usageErrors.join(' ') }));
+    } else {
+      for (const usageError of usageErrors) {
+        console.error(`WIS error: ${usageError}`);
+      }
+      console.error('Run `wis --help` for usage.');
+    }
+    return 2;
+  }
 
   if (flags.version) {
     console.log(`wis-oss ${WIS_VERSION}`);
@@ -321,7 +401,11 @@ export async function main(argv: string[]): Promise<number> {
             siteName: getStringFlag(flags, 'name') ?? path.basename(targetDir),
             siteUrl: getStringFlag(flags, 'url') ?? 'https://example.com',
           });
-          fs.writeFileSync(configPath, `${JSON.stringify(starter, null, 2)}\n`, 'utf8');
+          const siteUrlProblem = describeSiteUrlProblem(starter.siteUrl);
+          if (siteUrlProblem) {
+            throw new Error(`Invalid --url value: ${siteUrlProblem}`);
+          }
+          writeTextFileSafe(configPath, `${JSON.stringify(starter, null, 2)}\n`, initWriteOptions(targetDir));
           created.push('wis.config.json');
         }
 
@@ -419,15 +503,14 @@ export async function main(argv: string[]): Promise<number> {
           siteUrl: config.siteUrl,
           csvPath,
         });
-        const limitStr = getStringFlag(flags, 'limit');
-        const limit = limitStr ? Number(limitStr) : undefined;
+        const limit = parsePositiveIntFlag(getStringFlag(flags, 'limit'), 'limit');
         const ledgerFlag = getStringFlag(flags, 'ledger');
         const markPublished = parseCsvFlagList(getStringFlag(flags, 'complete'));
         const markDismissed = parseCsvFlagList(getStringFlag(flags, 'dismiss'));
 
         const report = discoverTopicOpportunities(rootDir, config, {
           queries,
-          limit: limit && Number.isFinite(limit) ? limit : undefined,
+          limit,
           ledgerPath: ledgerFlag ? path.resolve(ledgerFlag) : undefined,
           markPublished,
           markDismissed,
@@ -476,6 +559,13 @@ export async function main(argv: string[]): Promise<number> {
         const targetArgs = positionals.slice(1);
         const copyEnabled = flags['design-only'] === true ? false : config.qualityGates.copyEnabled;
         const designEnabled = flags['copy-only'] === true ? false : config.qualityGates.designEnabled;
+
+        if (flags.staged === true && targetArgs.length > 0) {
+          console.error(
+            'WIS error: --staged checks the staged files under --dir and cannot be combined with explicit paths.'
+          );
+          return 2;
+        }
 
         let report: QualityGateReport;
         if (flags.staged === true) {
@@ -598,14 +688,19 @@ export async function main(argv: string[]): Promise<number> {
 
         if (asJson) {
           console.log(JSON.stringify(result, null, 2));
-        } else if (!result.written) {
-          console.log(
-            `WIS Sitemap skipped: ${result.path} already exists (${result.urlCount} URLs; pass --force to overwrite).`
-          );
-        } else if (result.dryRun) {
-          console.log(`WIS Sitemap (dry-run): would write ${result.path} (${result.urlCount} URLs).`);
         } else {
-          console.log(`WIS Sitemap written: ${result.path} (${result.urlCount} URLs).`);
+          if (!result.written) {
+            console.log(
+              `WIS Sitemap skipped: ${result.path} already exists (${result.urlCount} URLs; pass --force to overwrite).`
+            );
+          } else if (result.dryRun) {
+            console.log(`WIS Sitemap (dry-run): would write ${result.path} (${result.urlCount} URLs).`);
+          } else {
+            console.log(`WIS Sitemap written: ${result.path} (${result.urlCount} URLs).`);
+          }
+          for (const skippedPage of result.excluded) {
+            console.log(`  - left out ${skippedPage.file} (${skippedPage.reason})`);
+          }
         }
         return 0;
       }
@@ -620,7 +715,7 @@ export async function main(argv: string[]): Promise<number> {
 
         const report = await verifyLiveSite(targetUrl, {
           routes,
-          recordReceipt: flags.record !== false,
+          recordReceipt: flags['no-record'] !== true,
           rootDir,
           stateDir: config.stateDir,
         });

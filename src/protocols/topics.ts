@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { WisConfig } from '../config.js';
 import type { SearchQueryRow } from '../connectors/types.js';
+import { writeTextFileSafe } from '../safe-fs.js';
 import { runSeoAudit, type PageSeoInventory } from './seo-audit.js';
 
 export type OpportunityCategory =
@@ -90,10 +91,16 @@ function loadLedger(ledgerPath: string): TopicLedger {
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as Partial<TopicLedger>;
-    if (parsed.schemaVersion === 1 && parsed.entries && typeof parsed.entries === 'object') {
+    if (
+      parsed &&
+      parsed.schemaVersion === 1 &&
+      parsed.entries &&
+      typeof parsed.entries === 'object' &&
+      !Array.isArray(parsed.entries)
+    ) {
       return {
         schemaVersion: 1,
-        updatedAt: parsed.updatedAt ?? new Date().toISOString(),
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
         entries: parsed.entries,
       };
     }
@@ -103,9 +110,22 @@ function loadLedger(ledgerPath: string): TopicLedger {
   return { schemaVersion: 1, updatedAt: new Date().toISOString(), entries: {} };
 }
 
-function saveLedger(ledgerPath: string, ledger: TopicLedger): void {
-  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
-  fs.writeFileSync(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8');
+function saveLedger(ledgerPath: string, ledger: TopicLedger, rootDir?: string): void {
+  // Never follows a symlinked ledger file; rootDir adds a containment check for the default path
+  writeTextFileSafe(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`, { rootDir });
+}
+
+const TOPIC_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,159}$/;
+
+/** Trims and validates a ledger slug (lowercase letters, digits, and hyphens). */
+export function normalizeTopicSlug(slug: string): string {
+  const clean = slug.trim().toLowerCase();
+  if (!TOPIC_SLUG_RE.test(clean)) {
+    throw new Error(
+      `Invalid topic slug "${clean.slice(0, 80)}": use the lowercase slug shown by \`wis topics\` (letters, digits, hyphens).`
+    );
+  }
+  return clean;
 }
 
 function findBestMatchingPage(query: string, pages: PageSeoInventory[]): PageSeoInventory | null {
@@ -153,10 +173,10 @@ export function updateTopicStatus(
   status: TopicLedgerEntry['status'],
   category: OpportunityCategory = 'cluster-gap'
 ): TopicLedgerEntry {
-  const normalizedSlug = slug.trim();
-  if (!normalizedSlug) {
+  if (!slug.trim()) {
     throw new Error('Topic slug must be non-empty.');
   }
+  const normalizedSlug = normalizeTopicSlug(slug);
   const ledger = loadLedger(ledgerPath);
   const now = new Date().toISOString();
   const existing = ledger.entries[normalizedSlug];
@@ -183,12 +203,24 @@ export function discoverTopicOpportunities(
   const queries = options.queries ?? [];
   const ledgerPath =
     options.ledgerPath ?? path.join(resolvedRoot, config.stateDir, 'topics-ledger.json');
+  if (
+    options.limit !== undefined &&
+    (!Number.isInteger(options.limit) || options.limit < 1)
+  ) {
+    throw new Error('Topic limit must be a positive integer.');
+  }
+  // Validate every status update before touching the ledger so a typo changes nothing
+  const publishSlugs = (options.markPublished ?? [])
+    .filter((s) => s.trim())
+    .map(normalizeTopicSlug);
+  const dismissSlugs = (options.markDismissed ?? [])
+    .filter((s) => s.trim())
+    .map(normalizeTopicSlug);
+
   const ledger = loadLedger(ledgerPath);
   const now = new Date().toISOString();
 
-  for (const pubSlug of options.markPublished ?? []) {
-    const clean = pubSlug.trim();
-    if (!clean) continue;
+  for (const clean of publishSlugs) {
     const prev = ledger.entries[clean];
     ledger.entries[clean] = {
       slug: clean,
@@ -199,9 +231,7 @@ export function discoverTopicOpportunities(
     };
   }
 
-  for (const disSlug of options.markDismissed ?? []) {
-    const clean = disSlug.trim();
-    if (!clean) continue;
+  for (const clean of dismissSlugs) {
     const prev = ledger.entries[clean];
     ledger.entries[clean] = {
       slug: clean,
@@ -357,13 +387,18 @@ export function discoverTopicOpportunities(
   }
 
   // Sort deterministically by priority descending, then slug ascending
-  candidates.sort((a, b) => b.priority - a.priority || a.slug.localeCompare(b.slug));
+  candidates.sort(
+    (a, b) => b.priority - a.priority || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0)
+  );
 
-  const limited = options.limit ? candidates.slice(0, options.limit) : candidates;
   const opportunities: TopicOpportunity[] = [];
 
-  for (const cand of limited) {
-    const existing = ledger.entries[cand.slug];
+  for (const cand of candidates) {
+    // The limit counts open opportunities, so published and dismissed topics never use up a slot
+    if (options.limit !== undefined && opportunities.length >= options.limit) break;
+    const existing = Object.prototype.hasOwnProperty.call(ledger.entries, cand.slug)
+      ? ledger.entries[cand.slug]
+      : undefined;
     if (existing && (existing.status === 'published' || existing.status === 'dismissed')) {
       continue;
     }
@@ -380,7 +415,7 @@ export function discoverTopicOpportunities(
 
   ledger.updatedAt = now;
   if (options.writeLedger !== false) {
-    saveLedger(ledgerPath, ledger);
+    saveLedger(ledgerPath, ledger, options.ledgerPath ? undefined : resolvedRoot);
   }
 
   return {

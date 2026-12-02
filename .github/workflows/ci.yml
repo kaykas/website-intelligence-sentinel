@@ -8,19 +8,31 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch or pull request supersedes any run still in progress
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
-        node-version: [20, 22]
+        node-version: [20, 22, 24]
 
     steps:
+      # checkout@v7 and setup-node@v7 declare the node24 action runtime. The v4 majors
+      # declare node20, which hosted runners no longer ship, so they run under a forced
+      # Node 24 with a deprecation annotation on every job.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
@@ -43,8 +55,8 @@ jobs:
       - name: Dogfood WIS quality gates
         run: |
           node bin/wis.mjs gate README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md docs claude-kit examples/studio-site
-          node bin/wis.mjs dashboard --dir examples/studio-site --gsc examples/studio-site/sample-gsc.csv --out /tmp/wis-ci-dashboard.html
-          node bin/wis.mjs gate /tmp/wis-ci-dashboard.html
+          node bin/wis.mjs dashboard --dir examples/studio-site --gsc examples/studio-site/sample-gsc.csv --out "$RUNNER_TEMP/wis-ci-dashboard.html"
+          node bin/wis.mjs gate "$RUNNER_TEMP/wis-ci-dashboard.html"
 
       - name: Verify npm pack and consumer install
         run: |
@@ -54,5 +66,7 @@ jobs:
           npm init -y >/dev/null
           npm install -D "$GITHUB_WORKSPACE/$TARBALL"
           npx --no-install wis init --name "CI Studio" --url "https://example.com" --claude
-          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"ci","version":"0.1.0"},"capabilities":{}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | node ./node_modules/wis-oss/bin/wis.mjs mcp --dir . | grep -q '"wis_audit"'
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"ci","version":"0.1.0"},"capabilities":{}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | node ./node_modules/wis-oss/bin/wis.mjs mcp --dir . > mcp-out.jsonl
+          grep -q '"protocolVersion":"2025-06-18"' mcp-out.jsonl
+          grep -q '"wis_audit"' mcp-out.jsonl
           rm -rf "$TMP_CONSUMER" "$GITHUB_WORKSPACE/$TARBALL"

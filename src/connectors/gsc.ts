@@ -1,13 +1,16 @@
 import type { ConnectorHealth, SearchConsoleConnector, SearchQueryRow } from './types.js';
+import { connectorFetch, type ConnectorHttpOptions } from './http.js';
 import { LocalSearchConsoleConnector } from './mock.js';
 
 export class GscConnector implements SearchConsoleConnector {
   readonly id = 'gsc';
   private readonly env: NodeJS.ProcessEnv;
+  private readonly http: ConnectorHttpOptions;
   private readonly fallback = new LocalSearchConsoleConnector();
 
-  constructor(env: NodeJS.ProcessEnv = process.env) {
+  constructor(env: NodeJS.ProcessEnv = process.env, http: ConnectorHttpOptions = {}) {
     this.env = env;
+    this.http = http;
   }
 
   status(): ConnectorHealth {
@@ -48,7 +51,8 @@ export class GscConnector implements SearchConsoleConnector {
     const start = new Date(end.getTime() - days * 86_400_000);
     const fmt = (d: Date) => d.toISOString().slice(0, 10);
 
-    const response = await fetch(
+    const response = await connectorFetch(
+      'GSC API',
       `https://www.googleapis.com/webmasters/v3/sites/${property}/searchAnalytics/query`,
       {
         method: 'POST',
@@ -62,7 +66,8 @@ export class GscConnector implements SearchConsoleConnector {
           dimensions: ['query', 'page'],
           rowLimit: options.rowLimit ?? 100,
         }),
-      }
+      },
+      this.http
     );
 
     if (!response.ok) {

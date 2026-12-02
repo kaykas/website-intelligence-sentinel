@@ -1,8 +1,7 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { WisConfig } from '../config.js';
 import type { ConnectorHealth } from '../connectors/types.js';
 import type { LaneResultV1 } from '../contracts.js';
+import { assertSafeWriteTarget, writeTextFileSafe } from '../safe-fs.js';
 import { WIS_VERSION } from '../version.js';
 import type { AeoAuditReport } from './aeo-geo.js';
 import type { QualityGateReport } from './quality-gates.js';
@@ -444,9 +443,9 @@ export function renderDashboardHtml(data: DashboardData): string {
 }
 
 export function writeDashboardHtml(outPath: string, data: DashboardData): string {
-  const resolved = path.resolve(outPath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  // Refuses to follow a symlink at the output path, checked before any rendering work
+  const resolved = assertSafeWriteTarget(outPath);
   const html = renderDashboardHtml(data);
-  fs.writeFileSync(resolved, html, 'utf8');
+  writeTextFileSafe(resolved, html);
   return resolved;
 }

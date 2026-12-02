@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_GATE_IGNORE_PATHS } from '../config.js';
+import { resolveRealPath, writeTextFileSafe } from '../safe-fs.js';
 
 export type GateKind = 'copy' | 'design';
 
@@ -300,13 +302,42 @@ const RHETORICAL_CLICHE_RE =
 const TRANSITION_ALL_RE = /(?:\btransition\s*:\s*all\b|\btransition-all\b)/gi;
 const WILL_CHANGE_ALL_RE = /\bwill-change\s*:\s*all\b/gi;
 const OUTLINE_NONE_RE = /(?:\boutline-none\b|\boutline\s*:\s*(?:none|0)\b)/gi;
-const CLICKABLE_NON_SEMANTIC_RE = /<(?:div|span)\b[^>]{0,300}\bonClick\s*=/gi;
+// React onClick, Svelte on:click (with |modifiers), and Vue @click / v-on:click (with .modifiers)
+const CLICKABLE_NON_SEMANTIC_RE =
+  /<(?:div|span)\b[^>]{0,300}?(?:\bon:?click(?:\|[a-z|]{1,60})?|@click(?:\.[a-z.]{1,60})?|\bv-on:click(?:\.[a-z.]{1,60})?)\s*=/gi;
+const KEYBOARD_HANDLER_RE = /(?:\bon:?key(?:down|up|press)|@key(?:down|up|press)|\bv-on:key(?:down|up|press))/i;
 const INERT_LINK_RE = /<a\b[^>]{0,300}\bhref\s*=\s*["'](?:#|javascript:\s*void\s*\(0\))["']/gi;
 const SCALE_ZERO_RE = /(?:\bscale\s*\(\s*0(?:\.0+)?\s*\)|\bscale-0\b)/gi;
 
-const COPY_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.html', '.htm', '.jsx', '.tsx']);
-const DESIGN_EXTENSIONS = new Set(['.html', '.htm', '.css', '.svg', '.tsx', '.jsx', '.mdx']);
+const COPY_EXTENSIONS = new Set([
+  '.md',
+  '.mdx',
+  '.txt',
+  '.html',
+  '.htm',
+  '.jsx',
+  '.tsx',
+  '.astro',
+  '.svelte',
+  '.svx',
+  '.vue',
+]);
+const DESIGN_EXTENSIONS = new Set([
+  '.html',
+  '.htm',
+  '.css',
+  '.svg',
+  '.tsx',
+  '.jsx',
+  '.mdx',
+  '.astro',
+  '.svelte',
+  '.svx',
+  '.vue',
+]);
 const FIXABLE_PROSE_EXTENSIONS = new Set(['.md', '.mdx', '.txt']);
+// Single-file components: script and style blocks hold code, the rest is rendered markup
+const MARKUP_COMPONENT_EXTENSIONS = new Set(['.html', '.htm', '.astro', '.svelte', '.vue']);
 
 function isMinifiedText(text: string): boolean {
   if (text.length <= MAX_AVG_LINE_LENGTH) return false;
@@ -543,19 +574,32 @@ function isListLine(line: string): boolean {
   return /^\s*(?:[-*+]|\d+[.)])\s+/.test(line);
 }
 
+// Blanks the leading `---` component-script fence of an .astro file while keeping line numbers
+function stripAstroFrontmatterPreserveLines(text: string): string {
+  const match = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?=\r?\n|$)/.exec(text);
+  if (!match) return text;
+  return `${preserveOnlyNewlines(match[0])}${text.slice(match[0].length)}`;
+}
+
 function stripCodeBlocksForCopy(text: string, ext: string): string {
-  if (ext === '.html' || ext === '.htm') {
-    let out = stripHtmlTagBlockPreserveLines(text, 'script');
+  if (MARKUP_COMPONENT_EXTENSIONS.has(ext)) {
+    let out = ext === '.astro' ? stripAstroFrontmatterPreserveLines(text) : text;
+    out = stripHtmlTagBlockPreserveLines(out, 'script');
     out = stripHtmlTagBlockPreserveLines(out, 'style');
     out = stripDelimitedPreserveLines(out, '<!--', '-->');
     return out;
   }
 
-  if (!FIXABLE_PROSE_EXTENSIONS.has(ext)) {
+  let source = text;
+  if (ext === '.svx') {
+    // mdsvex: Markdown prose plus Svelte script/style blocks
+    source = stripHtmlTagBlockPreserveLines(source, 'script');
+    source = stripHtmlTagBlockPreserveLines(source, 'style');
+  } else if (!FIXABLE_PROSE_EXTENSIONS.has(ext)) {
     return text;
   }
 
-  const lines = text.split('\n');
+  const lines = source.split('\n');
   const outLines: string[] = [];
   let inFrontmatter = false;
   let fence: { char: '`' | '~'; count: number } | null = null;
@@ -759,14 +803,19 @@ export function scrubCopyText(text: string, ext = '.md'): string {
       prevWasList = false;
     }
 
-    const spans = splitInlineProtectedSpans(line);
+    // Keep the original line ending (CRLF) and trailing whitespace (Markdown hard breaks) intact
+    const eol = line.endsWith('\r') ? '\r' : '';
+    const body = eol ? line.slice(0, -1) : line;
+    const spans = splitInlineProtectedSpans(body);
     const rebuilt = spans
       .map((span, spanIdx) =>
         span.protected ? span.text : scrubProseSegment(span.text, spanIdx === 0)
       )
       .join('');
 
-    return rebuilt.trimEnd();
+    if (rebuilt === body) return line;
+    const originalTrailing = /[ \t]*$/.exec(body)?.[0] ?? '';
+    return `${rebuilt.replace(/[ \t]+$/, '')}${originalTrailing}${eol}`;
   });
 
   return scrubbedLines.join('\n');
@@ -1026,10 +1075,7 @@ export function scanDesignTells(
     const idx = m.index ?? 0;
     const tagEnd = cleaned.indexOf('>', idx);
     const tagStr = cleaned.slice(idx, tagEnd !== -1 ? tagEnd + 1 : idx + 140);
-    return (
-      !tagStr.includes('role=') ||
-      (!tagStr.includes('onKeyDown') && !tagStr.includes('onKeyUp'))
-    );
+    return !tagStr.includes('role=') || !KEYBOARD_HANDLER_RE.test(tagStr);
   });
   if (nonSemanticHits.length > 0) {
     add(
@@ -1075,19 +1121,42 @@ export interface RunQualityGatesOptions {
   maxUppercaseRules?: number;
   ignorePaths?: string[];
   baseDir?: string;
+  /**
+   * When set, files and directories whose real path (after following symlinks)
+   * lands outside this directory are skipped instead of read.
+   */
+  containRoot?: string;
 }
 
 export function getDefaultGateTargets(rootDir: string): string[] {
   return [path.resolve(rootDir)];
 }
 
-function collectGateFiles(targets: string[], ignorePaths: string[]): string[] {
-  const ignore = new Set(ignorePaths);
-  const collected: string[] = [];
-  const seenRealFiles = new Set<string>();
-  const seenRealDirs = new Set<string>();
+interface CollectedGateFile {
+  path: string;
+  /** True when the file was reached through a symbolic link (file or any parent below the target). */
+  viaSymlink: boolean;
+}
 
-  const walk = (targetPath: string): void => {
+function collectGateFiles(
+  targets: string[],
+  ignorePaths: string[],
+  containRoot?: string
+): CollectedGateFile[] {
+  const ignore = new Set(ignorePaths);
+  const collected: CollectedGateFile[] = [];
+  // real path -> index in `collected`, so a direct visit can replace an earlier symlink alias
+  const seenRealFiles = new Map<string, number>();
+  const seenRealDirs = new Set<string>();
+  const realContainRoot = containRoot ? resolveRealPath(containRoot) : null;
+
+  const isContained = (real: string): boolean => {
+    if (!realContainRoot) return true;
+    const rel = path.relative(realContainRoot, real);
+    return !rel.startsWith('..') && !path.isAbsolute(rel);
+  };
+
+  const walk = (targetPath: string, viaSymlink: boolean): void => {
     const resolved = path.resolve(targetPath);
     let lstat: fs.Stats;
     try {
@@ -1105,13 +1174,21 @@ function collectGateFiles(targets: string[], ignorePaths: string[]): string[] {
       // Broken symlink or unreadable target
       return;
     }
+    if (!isContained(real)) return;
+    const reachedViaSymlink = viaSymlink || lstat.isSymbolicLink();
 
     if (stat.isFile()) {
       if (stat.size > MAX_SCAN_FILE_BYTES) return;
       const ext = path.extname(resolved).toLowerCase();
-      if ((COPY_EXTENSIONS.has(ext) || DESIGN_EXTENSIONS.has(ext)) && !seenRealFiles.has(real)) {
-        seenRealFiles.add(real);
-        collected.push(resolved);
+      if (COPY_EXTENSIONS.has(ext) || DESIGN_EXTENSIONS.has(ext)) {
+        const existingIdx = seenRealFiles.get(real);
+        if (existingIdx === undefined) {
+          seenRealFiles.set(real, collected.length);
+          collected.push({ path: resolved, viaSymlink: reachedViaSymlink });
+        } else if (collected[existingIdx].viaSymlink && !reachedViaSymlink) {
+          // Prefer the real file over its alias so --fix can still apply to it
+          collected[existingIdx] = { path: resolved, viaSymlink: false };
+        }
       }
       return;
     }
@@ -1127,15 +1204,15 @@ function collectGateFiles(targets: string[], ignorePaths: string[]): string[] {
       }
       for (const entry of entries) {
         if (ignore.has(entry.name)) continue;
-        walk(path.join(resolved, entry.name));
+        walk(path.join(resolved, entry.name), reachedViaSymlink);
       }
     }
   };
 
   for (const t of targets) {
-    walk(t);
+    walk(t, false);
   }
-  return collected.sort();
+  return collected.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
 export function runQualityGates(
@@ -1145,23 +1222,16 @@ export function runQualityGates(
   const checkCopy = options.copy !== false;
   const checkDesign = options.design !== false;
   const applyFix = Boolean(options.fix);
-  const ignorePaths = options.ignorePaths ?? [
-    'node_modules',
-    'dist',
-    '.git',
-    '.next',
-    '.wis',
-    'build',
-  ];
+  const ignorePaths = options.ignorePaths ?? DEFAULT_GATE_IGNORE_PATHS;
   const baseDir = options.baseDir ? path.resolve(options.baseDir) : process.cwd();
 
-  const files = collectGateFiles(targets, ignorePaths);
+  const files = collectGateFiles(targets, ignorePaths, options.containRoot);
   const results: FileGateResult[] = [];
   let filesFixed = 0;
   let copyFindingsCount = 0;
   let designFindingsCount = 0;
 
-  for (const absPath of files) {
+  for (const { path: absPath, viaSymlink } of files) {
     const ext = path.extname(absPath).toLowerCase();
     const displayPath = path.relative(baseDir, absPath) || path.basename(absPath);
     let content = fs.readFileSync(absPath, 'utf8');
@@ -1171,13 +1241,14 @@ export function runQualityGates(
 
     let fixed = false;
 
-    // Safe prose-only --fix: strictly .md, .mdx, .txt (never rewrite code/markup files)
-    if (applyFix && checkCopy && FIXABLE_PROSE_EXTENSIONS.has(ext)) {
+    // Safe prose-only --fix: strictly .md, .mdx, .txt (never rewrite code/markup files),
+    // and never through a symbolic link, whose real target may live outside the project.
+    if (applyFix && checkCopy && !viaSymlink && FIXABLE_PROSE_EXTENSIONS.has(ext)) {
       const preCopy = scanCopyTells(content, displayPath);
       if (preCopy.length > 0) {
         const scrubbed = scrubCopyText(content, ext);
         if (scrubbed !== content) {
-          fs.writeFileSync(absPath, scrubbed, 'utf8');
+          writeTextFileSafe(absPath, scrubbed);
           content = scrubbed;
           fixed = true;
           filesFixed += 1;

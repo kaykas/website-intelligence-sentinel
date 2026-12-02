@@ -1,13 +1,17 @@
 import type { ConnectorHealth, CrawledPage, CrawlerConnector } from './types.js';
+import { connectorFetch, type ConnectorHttpOptions } from './http.js';
 import { LocalCrawlerConnector } from './mock.js';
+import { validateVerifyTargetUrl } from '../protocols/verify.js';
 
 export class FirecrawlConnector implements CrawlerConnector {
   readonly id = 'firecrawl';
   private readonly env: NodeJS.ProcessEnv;
+  private readonly http: ConnectorHttpOptions;
   private readonly fallback = new LocalCrawlerConnector();
 
-  constructor(env: NodeJS.ProcessEnv = process.env) {
+  constructor(env: NodeJS.ProcessEnv = process.env, http: ConnectorHttpOptions = {}) {
     this.env = env;
+    this.http = http;
   }
 
   status(): ConnectorHealth {
@@ -31,14 +35,22 @@ export class FirecrawlConnector implements CrawlerConnector {
       return this.fallback.scrapeUrl(url);
     }
 
-    const response = await fetch('https://api.firecrawl.dev/v1/scrape', {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${this.env.WIS_FIRECRAWL_API_KEY!.trim()}`,
-        'content-type': 'application/json',
+    // Same scheme, credential, and metadata-host screening as the local crawler
+    const target = validateVerifyTargetUrl(url).toString();
+
+    const response = await connectorFetch(
+      'Firecrawl API',
+      'https://api.firecrawl.dev/v1/scrape',
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${this.env.WIS_FIRECRAWL_API_KEY!.trim()}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ url: target, formats: ['markdown'] }),
       },
-      body: JSON.stringify({ url, formats: ['markdown'] }),
-    });
+      this.http
+    );
 
     if (!response.ok) {
       throw new Error(`Firecrawl API returned HTTP ${response.status}`);
@@ -49,7 +61,7 @@ export class FirecrawlConnector implements CrawlerConnector {
     };
 
     return {
-      url,
+      url: target,
       status: body.data?.metadata?.statusCode ?? 200,
       title: body.data?.metadata?.title,
       markdown: body.data?.markdown ?? '',

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeTextFileSafe } from './safe-fs.js';
 
 export const LANE_STATES = [
   'PROPOSED',
@@ -96,9 +97,9 @@ export function getLedgerPath(rootDir: string, stateDir = '.wis'): string {
 }
 
 export function appendReceipt(ledgerPath: string, receipt: LaneResultV1): void {
-  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
   const line = `${JSON.stringify(receipt)}\n`;
-  fs.appendFileSync(ledgerPath, line, 'utf8');
+  // Append without following a symlinked ledger file
+  writeTextFileSafe(ledgerPath, line, { append: true });
 }
 
 export function readReceipts(ledgerPath: string): LaneResultV1[] {

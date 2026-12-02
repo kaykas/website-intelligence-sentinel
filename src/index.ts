@@ -1,5 +1,11 @@
 export * from './version.js';
 export * from './config.js';
+export {
+  assertSafeWriteTarget,
+  resolveRealPath,
+  writeTextFileSafe,
+  type SafeWriteOptions,
+} from './safe-fs.js';
 export * from './contracts.js';
 export * from './connectors/index.js';
 export * from './protocols/seo-audit.js';

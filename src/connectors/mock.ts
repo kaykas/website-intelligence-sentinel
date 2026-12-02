@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { safeFetchText } from '../protocols/verify.js';
+import { WIS_VERSION } from '../version.js';
 import type {
   AnalyticsConnector,
   AnalyticsSummary,
@@ -229,7 +230,7 @@ export class LocalCrawlerConnector implements CrawlerConnector {
 
   async scrapeUrl(url: string): Promise<CrawledPage> {
     const res = await safeFetchText(url, {
-      userAgent: 'wis-oss/0.2 (+https://github.com/kaykas/website-intelligence-sentinel)',
+      userAgent: `wis-oss/${WIS_VERSION} (+https://github.com/kaykas/website-intelligence-sentinel)`,
     });
     const html = res.text;
     const titleMatch = html.match(/<title[^>]{0,200}>([\s\S]{1,300}?)<\/title>/i);

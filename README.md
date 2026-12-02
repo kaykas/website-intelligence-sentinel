@@ -53,12 +53,31 @@ Read the full walkthrough in [docs/CLAUDE-WORKFLOW.md](docs/CLAUDE-WORKFLOW.md).
 
 | Protocol | CLI command | MCP tool | What it checks or produces |
 | --- | --- | --- | --- |
-| Technical SEO Audit | `wis audit` | `wis_audit` | Page titles, meta descriptions, absolute canonicals, H1 hierarchy, broken local `<a>` / `<Link>` / Markdown links, sitemap, and `robots.txt` across Next.js, Astro, SvelteKit, and static HTML. |
-| AEO, GEO, and Sitemap Substrate | `wis aeo-init` / `wis sitemap` | `wis_aeo_check` / `wis_aeo_init` | Audits and generates `llms.txt`, `llms-full.txt`, train-vs-cite `robots.txt`, `sitemap.xml` (`--with-sitemap`), and JSON-LD detection. |
+| Technical SEO Audit | `wis audit` | `wis_audit` | Page titles, meta descriptions, absolute same-origin canonicals, H1 hierarchy, broken local `<a>` / `<Link>` / Markdown links (dynamic routes such as `/blog/[slug]` are matched), sitemap, and `robots.txt` across Next.js, Astro, SvelteKit, and static HTML. |
+| AEO, GEO, and Sitemap Substrate | `wis aeo-init` / `wis sitemap` | `wis_aeo_check` / `wis_aeo_init` | Audits and generates `llms.txt`, `llms-full.txt`, train-vs-cite `robots.txt`, `sitemap.xml` (`--with-sitemap`), and JSON-LD detection. Reads `robots.txt` groups per RFC 9309 and reports blocked citation crawlers as errors. Generated indexes leave out dynamic route templates, `noindex` pages, and pages canonicalized to another origin. |
 | Topic Discovery | `wis topics` | `wis_topics` | Inventories existing pages, scores striking-distance queries, low-CTR snippets, and missing clusters, and tracks topic status (`--complete`, `--dismiss`). |
-| Anti-AI Quality Gates | `wis gate` | `wis_gate` | Fail-closed scanner for 34+ AI writing tells (with prose-only `--fix` and git pre-commit `--staged` mode) and 20 deterministic UI/CSS/accessibility design tells. |
-| Post-Deploy Verification | `wis verify <url>` | `wis_verify` | Checks HTTP 200, metadata, `robots.txt`, `llms.txt`, and error-page markers with redirect-safe SSRF protection, writing honest `LaneResultV1` receipts. |
+| Anti-AI Quality Gates | `wis gate` | `wis_gate` | Fail-closed scanner for 34+ AI writing tells (with prose-only `--fix` and git pre-commit `--staged` mode) and 20 deterministic UI/CSS/accessibility design tells across Markdown, HTML, JSX/TSX, Astro, Svelte, mdsvex, and Vue files. |
+| Post-Deploy Verification | `wis verify <url>` | `wis_verify` | Checks HTTP 200, metadata, `robots.txt`, `llms.txt`, and error-page markers with redirect-safe and DNS-screened SSRF protection, writing honest `LaneResultV1` receipts (`--no-record` skips the receipt). |
 | Static Health Dashboard | `wis dashboard` | `wis_dashboard` | Renders a self-contained `wis-dashboard.html` report that itself passes `wis gate` with zero findings. |
+
+## CLI Conventions
+
+- Exit code `0` means success, `1` means a failed gate, a failed verification, or a runtime error, and `2` means a usage error.
+- Unknown options and options missing their value stop the run with exit code `2`. A mistyped flag such as `--stagd` never falls back to a different check.
+- `wis gate --staged` checks staged files under `--dir` only, so it works when the site lives in a sub-directory of a larger repository. It reads the working-tree copy of each staged file and cannot be combined with explicit paths.
+- `wis verify` records a receipt by default. Pass `--no-record` for a read-only check. Base URLs with a query string or embedded credentials are rejected so secrets never reach `.wis/receipts.jsonl`.
+- Run `wis --help` for the full option list per command.
+
+## Safety Model
+
+WIS is built to run inside repositories you did not write, including through an MCP client:
+
+- **Outbound requests.** `wis verify` and the local crawler only speak `http:` and `https:`, follow at most 5 redirects with every hop validated first, cap response bodies at 2 MB, and refuse link-local and cloud metadata targets by literal address, by hostname, and by DNS answer.
+- **File writes.** Project files (`llms.txt`, `robots.txt`, `sitemap.xml`, and everything `wis init` creates) must resolve inside the project root, so a symbolic link that points outside it is refused. The dashboard, the topic ledger, and the receipt ledger are never written through any symbolic link.
+- **File reads.** The SEO audit and every MCP tool skip files and folders that resolve outside the project root through symbolic links.
+- **MCP arguments.** `dir`, `paths`, `outPath`, `publicDir`, and `gscCsvPath` must stay inside the server root. `outPath` must be an `.html` file.
+
+Details and reporting instructions live in [SECURITY.md](SECURITY.md).
 
 ## Honest Receipts (`LaneResultV1`)
 

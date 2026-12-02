@@ -1,8 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WisConfig } from '../config.js';
-import { isPathInsideRoot } from '../config.js';
-import { runSeoAudit, type PageSeoInventory } from './seo-audit.js';
+import { assertSafeWriteTarget, isPathInsideRoot, writeTextFileSafe } from '../safe-fs.js';
+import {
+  isConcreteRoute,
+  isErrorPageRoute,
+  runSeoAudit,
+  type PageSeoInventory,
+} from './seo-audit.js';
 
 export interface AeoFinding {
   severity: 'error' | 'warning' | 'info';
@@ -18,6 +23,8 @@ export interface RobotsPolicyAudit {
   missingTrainBlocks: string[];
   allowedCiteCrawlers: string[];
   missingCiteAllows: string[];
+  /** Citation/search crawlers that the file shuts out of the whole site (own group or `*` fallback). */
+  blockedCiteCrawlers: string[];
   hasSitemapDirective: boolean;
 }
 
@@ -42,38 +49,52 @@ export interface AeoInitResult {
   previews: Record<string, string>;
 }
 
-function parseRobotsRules(content: string): Map<string, { allow: string[]; disallow: string[] }> {
-  const map = new Map<string, { allow: string[]; disallow: string[] }>();
-  let activeAgents: string[] = [];
+interface RobotsGroupRules {
+  allow: string[];
+  disallow: string[];
+}
 
-  for (const rawLine of content.split(/\r?\n/)) {
+/**
+ * Groups rules per RFC 9309: consecutive User-agent lines share the rules that
+ * follow them, a User-agent line after a rule starts a new group, and blank
+ * lines carry no meaning.
+ */
+function parseRobotsRules(content: string): Map<string, RobotsGroupRules> {
+  const map = new Map<string, RobotsGroupRules>();
+  let activeAgents: string[] = [];
+  let lastWasUserAgent = false;
+
+  for (const rawLine of content.replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const line = rawLine.replace(/#.*$/, '').trim();
-    if (!line) {
-      activeAgents = [];
-      continue;
-    }
+    if (!line) continue;
     const idx = line.indexOf(':');
     if (idx === -1) continue;
     const directive = line.slice(0, idx).trim().toLowerCase();
     const value = line.slice(idx + 1).trim();
 
     if (directive === 'user-agent') {
+      if (!lastWasUserAgent) activeAgents = [];
       const agent = value.toLowerCase();
       activeAgents.push(agent);
       if (!map.has(agent)) {
         map.set(agent, { allow: [], disallow: [] });
       }
-    } else if (directive === 'disallow') {
+      lastWasUserAgent = true;
+    } else if (directive === 'disallow' || directive === 'allow') {
       for (const agent of activeAgents) {
-        map.get(agent)?.disallow.push(value);
+        map.get(agent)?.[directive].push(value);
       }
-    } else if (directive === 'allow') {
-      for (const agent of activeAgents) {
-        map.get(agent)?.allow.push(value);
-      }
+      lastWasUserAgent = false;
     }
   }
   return map;
+}
+
+const isRootPattern = (value: string): boolean => value === '/' || value === '/*';
+
+// A whole-site block: Disallow: / with no equally specific Allow: / (Allow wins ties per RFC 9309)
+function isFullyBlocked(entry: RobotsGroupRules | undefined): boolean {
+  return Boolean(entry && entry.disallow.some(isRootPattern) && !entry.allow.some(isRootPattern));
 }
 
 export function auditAeoSubstrate(
@@ -150,6 +171,7 @@ export function auditAeoSubstrate(
   const missingTrainBlocks: string[] = [];
   const allowedCiteCrawlers: string[] = [];
   const missingCiteAllows: string[] = [];
+  const blockedCiteCrawlers: string[] = [];
   let hasSitemapDirective = false;
 
   if (robotsPresent) {
@@ -157,9 +179,13 @@ export function auditAeoSubstrate(
     hasSitemapDirective = /^sitemap\s*:/im.test(robotsContent);
     const rules = parseRobotsRules(robotsContent);
 
+    // A crawler obeys its own group when one exists and falls back to `*` otherwise
+    const wildcard = rules.get('*');
+    const effectiveRules = (bot: string): RobotsGroupRules | undefined =>
+      rules.get(bot.toLowerCase()) ?? wildcard;
+
     for (const bot of config.aeo.trainCrawlers) {
-      const entry = rules.get(bot.toLowerCase());
-      if (entry && entry.disallow.includes('/')) {
+      if (isFullyBlocked(effectiveRules(bot))) {
         blockedTrainCrawlers.push(bot);
       } else {
         missingTrainBlocks.push(bot);
@@ -167,12 +193,25 @@ export function auditAeoSubstrate(
     }
 
     for (const bot of config.aeo.citeCrawlers) {
-      const entry = rules.get(bot.toLowerCase());
-      if (entry && entry.allow.includes('/')) {
+      const own = rules.get(bot.toLowerCase());
+      if (isFullyBlocked(effectiveRules(bot))) {
+        blockedCiteCrawlers.push(bot);
+      } else if (own && own.allow.some(isRootPattern)) {
         allowedCiteCrawlers.push(bot);
       } else {
         missingCiteAllows.push(bot);
       }
+    }
+
+    if (blockedCiteCrawlers.length > 0) {
+      findings.push({
+        severity: 'error',
+        code: 'robots_cite_crawlers_blocked',
+        file: path.relative(resolvedRoot, robotsPath),
+        message: `AI citation/search crawlers are blocked from the whole site: ${blockedCiteCrawlers.join(', ')}.`,
+        action:
+          'Remove the Disallow: / rule that applies to these crawlers (their own group or the * group) so answer engines can cite the site.',
+      });
     }
 
     if (missingTrainBlocks.length > 0) {
@@ -180,7 +219,7 @@ export function auditAeoSubstrate(
         severity: 'warning',
         code: 'robots_train_crawlers_open',
         file: path.relative(resolvedRoot, robotsPath),
-        message: `AI training crawlers not explicitly blocked: ${missingTrainBlocks.join(', ')}.`,
+        message: `AI training crawlers not blocked: ${missingTrainBlocks.join(', ')}.`,
         action: 'Add explicit Disallow: / blocks for AI training crawlers while allowing citation bots.',
       });
     }
@@ -257,17 +296,125 @@ export function auditAeoSubstrate(
       missingTrainBlocks,
       allowedCiteCrawlers,
       missingCiteAllows,
+      blockedCiteCrawlers,
       hasSitemapDirective,
     },
     findings,
   };
 }
 
+export type PageExclusionReason =
+  | 'dynamic-route'
+  | 'error-page'
+  | 'noindex'
+  | 'cross-origin-canonical'
+  | 'invalid-url';
+
+export interface IndexablePageEntry {
+  url: string;
+  page: PageSeoInventory;
+}
+
+export interface IndexablePageSelection {
+  entries: IndexablePageEntry[];
+  excluded: Array<{ route: string; file: string; reason: PageExclusionReason }>;
+}
+
+function siteBase(config: WisConfig): string {
+  return config.siteUrl.trim().replace(/\/+$/, '');
+}
+
+// Percent-encodes spaces and non-ASCII characters; returns null for unparseable input
+function toAbsoluteUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function routeToUrl(base: string, route: string): string | null {
+  const clean = route.startsWith('/') ? route : `/${route}`;
+  return toAbsoluteUrl(`${base}${clean === '/' ? '/' : clean.replace(/\/+$/, '')}`);
+}
+
+/**
+ * Picks the pages that belong in sitemap.xml and llms.txt and resolves one
+ * absolute URL for each. Dynamic route templates, error pages, noindex pages,
+ * and pages whose canonical points at another origin are left out with a reason.
+ */
+export function selectIndexablePages(
+  config: WisConfig,
+  pages: PageSeoInventory[]
+): IndexablePageSelection {
+  const base = siteBase(config);
+  let siteOrigin: string | null = null;
+  try {
+    siteOrigin = new URL(base).origin;
+  } catch {
+    siteOrigin = null;
+  }
+
+  const entries: IndexablePageEntry[] = [];
+  const excluded: IndexablePageSelection['excluded'] = [];
+  const seen = new Set<string>();
+
+  for (const page of pages) {
+    const skip = (reason: PageExclusionReason): void => {
+      excluded.push({ route: page.route, file: page.file, reason });
+    };
+    if (!isConcreteRoute(page.route)) {
+      skip('dynamic-route');
+      continue;
+    }
+    if (isErrorPageRoute(page.route)) {
+      skip('error-page');
+      continue;
+    }
+    if (page.noindex) {
+      skip('noindex');
+      continue;
+    }
+
+    let url: string | null = null;
+    const canonical = page.canonical?.trim();
+    if (canonical && /^https?:\/\//i.test(canonical)) {
+      url = toAbsoluteUrl(canonical);
+      if (url && siteOrigin && new URL(url).origin !== siteOrigin) {
+        skip('cross-origin-canonical');
+        continue;
+      }
+    }
+    url = url ?? routeToUrl(base, page.route);
+    if (!url) {
+      skip('invalid-url');
+      continue;
+    }
+    if (seen.has(url)) continue;
+    seen.add(url);
+    entries.push({ url, page });
+  }
+
+  return { entries, excluded };
+}
+
+// Collapses whitespace so a value can never break out of its Markdown line
+function singleLine(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+function markdownLinkLabel(value: string): string {
+  return singleLine(value).replace(/[[\]]/g, (ch) => `\\${ch}`);
+}
+
 export function generateLlmsTxt(config: WisConfig, pages: PageSeoInventory[]): string {
+  const base = siteBase(config);
   const lines: string[] = [
-    `# ${config.siteName}`,
+    `# ${singleLine(config.siteName)}`,
     '',
-    `> ${config.description}`,
+    `> ${singleLine(config.description)}`,
     '',
     '## Key Pages',
     '',
@@ -275,16 +422,16 @@ export function generateLlmsTxt(config: WisConfig, pages: PageSeoInventory[]): s
 
   const addedUrls = new Set<string>();
   for (const link of config.aeo.coreLinks) {
-    lines.push(`- [${link.title}](${link.url}): ${link.description}`);
-    addedUrls.add(link.url);
+    const linkUrl = singleLine(link.url);
+    lines.push(`- [${markdownLinkLabel(link.title)}](${linkUrl}): ${singleLine(link.description)}`);
+    addedUrls.add(toAbsoluteUrl(linkUrl) ?? linkUrl);
   }
 
-  for (const page of pages) {
-    const url = `${config.siteUrl}${page.route === '/' ? '/' : page.route}`;
+  for (const { url, page } of selectIndexablePages(config, pages).entries) {
     if (addedUrls.has(url)) continue;
     const title = page.title || page.h1s[0] || page.route;
     const desc = page.metaDescription || `Page at ${page.route}.`;
-    lines.push(`- [${title}](${url}): ${desc}`);
+    lines.push(`- [${markdownLinkLabel(title)}](${url}): ${singleLine(desc)}`);
     addedUrls.add(url);
   }
 
@@ -292,7 +439,7 @@ export function generateLlmsTxt(config: WisConfig, pages: PageSeoInventory[]): s
   lines.push('## Full Index');
   lines.push('');
   lines.push(
-    `- [Full Site Knowledge Index](${config.siteUrl}/llms-full.txt): Complete page titles, summaries, and section outline.`
+    `- [Full Site Knowledge Index](${base}/llms-full.txt): Complete page titles, summaries, and section outline.`
   );
   lines.push('');
   return lines.join('\n');
@@ -300,25 +447,24 @@ export function generateLlmsTxt(config: WisConfig, pages: PageSeoInventory[]): s
 
 export function generateLlmsFullTxt(config: WisConfig, pages: PageSeoInventory[]): string {
   const lines: string[] = [
-    `# ${config.siteName} (Full Index)`,
+    `# ${singleLine(config.siteName)} (Full Index)`,
     '',
-    `> ${config.description}`,
+    `> ${singleLine(config.description)}`,
     '',
-    `Canonical origin: ${config.siteUrl}`,
+    `Canonical origin: ${siteBase(config)}`,
     '',
   ];
 
-  for (const page of pages) {
-    const url = `${config.siteUrl}${page.route === '/' ? '/' : page.route}`;
-    lines.push(`## ${page.title || page.h1s[0] || page.route}`);
+  for (const { url, page } of selectIndexablePages(config, pages).entries) {
+    lines.push(`## ${singleLine(page.title || page.h1s[0] || page.route)}`);
     lines.push(`URL: ${url}`);
     if (page.metaDescription) {
-      lines.push(`Summary: ${page.metaDescription}`);
+      lines.push(`Summary: ${singleLine(page.metaDescription)}`);
     }
     if (page.headings.length > 0) {
       lines.push('Sections:');
       for (const h of page.headings) {
-        lines.push(`- H${h.level}: ${h.text}`);
+        lines.push(`- H${h.level}: ${singleLine(h.text)}`);
       }
     }
     if (page.jsonLdTypes.length > 0) {
@@ -366,36 +512,34 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
-export function generateSitemapXml(config: WisConfig, pages: PageSeoInventory[]): string {
-  const base = config.siteUrl.replace(/\/+$/, '');
+/** Sorted, de-duplicated absolute URLs for sitemap.xml (site root first, then code-unit order). */
+export function collectSitemapUrls(config: WisConfig, pages: PageSeoInventory[]): string[] {
+  const base = siteBase(config);
   const urls = new Set<string>();
 
   for (const route of config.routes) {
-    const clean = route.startsWith('/') ? route : `/${route}`;
-    urls.add(`${base}${clean === '/' ? '/' : clean.replace(/\/+$/, '')}`);
+    if (!isConcreteRoute(route) || isErrorPageRoute(route)) continue;
+    const url = routeToUrl(base, route);
+    if (url) urls.add(url);
+  }
+  for (const { url } of selectIndexablePages(config, pages).entries) {
+    urls.add(url);
   }
 
-  for (const page of pages) {
-    if (page.canonical && /^https?:\/\//i.test(page.canonical.trim())) {
-      urls.add(page.canonical.trim());
-    } else {
-      const clean = page.route.startsWith('/') ? page.route : `/${page.route}`;
-      urls.add(`${base}${clean === '/' ? '/' : clean.replace(/\/+$/, '')}`);
-    }
-  }
-
-  const sortedUrls = Array.from(urls).sort((a, b) => {
-    const rootUrl = `${base}/`;
-    if (a === rootUrl) return -1;
+  const rootUrl = toAbsoluteUrl(`${base}/`) ?? `${base}/`;
+  return Array.from(urls).sort((a, b) => {
+    if (a === rootUrl) return b === rootUrl ? 0 : -1;
     if (b === rootUrl) return 1;
-    return a.localeCompare(b);
+    return a < b ? -1 : a > b ? 1 : 0;
   });
+}
 
+export function generateSitemapXml(config: WisConfig, pages: PageSeoInventory[]): string {
   const lines: string[] = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
   ];
-  for (const loc of sortedUrls) {
+  for (const loc of collectSitemapUrls(config, pages)) {
     lines.push('  <url>');
     lines.push(`    <loc>${escapeXml(loc)}</loc>`);
     lines.push('  </url>');
@@ -411,6 +555,8 @@ export interface WriteSitemapResult {
   dryRun: boolean;
   urlCount: number;
   xml: string;
+  /** Discovered pages left out of the sitemap, with the reason for each. */
+  excluded: IndexablePageSelection['excluded'];
 }
 
 export function writeSitemapXml(
@@ -426,21 +572,25 @@ export function writeSitemapXml(
   const publicDir = path.resolve(resolvedRoot, targetPublicRel);
   const seo = runSeoAudit(resolvedRoot, config);
   const xml = generateSitemapXml(config, seo.pages);
-  const urlCount = (xml.match(/<loc>/g) ?? []).length;
+  const urlCount = collectSitemapUrls(config, seo.pages).length;
+  const { excluded } = selectIndexablePages(config, seo.pages);
 
   const dest = path.join(publicDir, 'sitemap.xml');
   const rel = path.relative(resolvedRoot, dest);
+  const dryRun = Boolean(options.dryRun);
 
   if (fs.existsSync(dest) && !options.force) {
-    return { path: rel, written: false, dryRun: Boolean(options.dryRun), urlCount, xml };
+    return { path: rel, written: false, dryRun, urlCount, xml, excluded };
   }
 
-  if (!options.dryRun) {
-    fs.mkdirSync(publicDir, { recursive: true });
-    fs.writeFileSync(dest, xml, 'utf8');
+  // Fails before any write when the target resolves outside the project root
+  const writeOptions = { rootDir: resolvedRoot, followSymlinksInsideRoot: true };
+  assertSafeWriteTarget(dest, writeOptions);
+  if (!dryRun) {
+    writeTextFileSafe(dest, xml, writeOptions);
   }
 
-  return { path: rel, written: true, dryRun: Boolean(options.dryRun), urlCount, xml };
+  return { path: rel, written: true, dryRun, urlCount, xml, excluded };
 }
 
 export function initAeoSubstrate(
@@ -472,10 +622,9 @@ export function initAeoSubstrate(
 
   const written: string[] = [];
   const skipped: string[] = [];
-
-  if (!options.dryRun) {
-    fs.mkdirSync(publicDir, { recursive: true });
-  }
+  const pending: Array<{ dest: string; rel: string; content: string }> = [];
+  // In-project symlinks are followed; links that leave the project root are refused
+  const writeOptions = { rootDir: resolvedRoot, followSymlinksInsideRoot: true };
 
   for (const [filename, content] of Object.entries(artifacts)) {
     const dest = path.join(publicDir, filename);
@@ -484,10 +633,16 @@ export function initAeoSubstrate(
       skipped.push(rel);
       continue;
     }
+    // Validate every target first so an escaping path aborts before any file is written
+    assertSafeWriteTarget(dest, writeOptions);
+    pending.push({ dest, rel, content });
+  }
+
+  for (const item of pending) {
     if (!options.dryRun) {
-      fs.writeFileSync(dest, content, 'utf8');
+      writeTextFileSafe(item.dest, item.content, writeOptions);
     }
-    written.push(rel);
+    written.push(item.rel);
   }
 
   return {

@@ -41,6 +41,14 @@ npx --no-install wis topics --dir .
 
 If a configured connector is missing its environment variables, `connector.status()` reports `mode: "unconfigured"` along with the exact missing variable names, and local commands continue gracefully without crashing.
 
+## Live Connector Behavior
+
+- **Timeouts.** Every live connector request is cut off after 20 seconds with an error that names the provider. Pass `{ timeoutMs }` as the second constructor argument (or the third argument of `createConnectors`) to change it.
+- **IndexNow.** Only URLs on the same host as `siteUrl` are submitted, duplicates are collapsed, and a batch is capped at 10,000 URLs. IndexNow rejects a whole batch when one URL is off-host, so WIS filters first and reports how many URLs it skipped.
+- **Microsoft Clarity.** `totalSessions` is the sum of `totalSessionCount` in the `Traffic` metric, and `topPages` lists sessions per URL. The Data Export API serves 1 to 3 days, so the window is clamped to that range.
+- **Firecrawl.** Target URLs pass the same scheme, credential, and metadata-host checks as the local crawler before they are sent to the API.
+- **Anthropic.** The default model is `claude-sonnet-5-5`. Set `WIS_LLM_MODEL` to use a different model ID.
+
 ## Zero-Key Google Search Console Workflow (CSV)
 
 You do not need OAuth or service-account credentials to feed real Search Console data into `wis topics` or `wis dashboard`:
@@ -61,7 +69,7 @@ The built-in CSV parser accepts standard GSC columns (`Query`/`Top queries`, opt
 To add a new provider (for example, Plausible Analytics or an OpenAI-compatible endpoint):
 
 1. Implement the matching interface from `src/connectors/types.ts` (for example, `AnalyticsConnector`).
-2. Read credentials only from an injected `env: NodeJS.ProcessEnv` object in the constructor so unit tests stay deterministic.
+2. Read credentials only from an injected `env: NodeJS.ProcessEnv` object in the constructor so unit tests stay deterministic. Accept `ConnectorHttpOptions` as the second constructor argument and send requests through `connectorFetch` from `src/connectors/http.ts`, which applies the timeout and lets tests inject `fetchImpl`.
 3. Implement `status(): ConnectorHealth` returning `mode: "live"` when required env vars exist and `mode: "unconfigured"` when absent.
 4. Register the new provider ID in `src/config.ts` and `src/connectors/index.ts`.
 5. Add unit tests covering both unconfigured fallback behavior and mocked HTTP responses.
