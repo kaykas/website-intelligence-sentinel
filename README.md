@@ -28,6 +28,8 @@ node bin/wis.mjs dashboard --dir examples/studio-site --gsc examples/studio-site
 
 Open `examples/studio-site/wis-dashboard.html` in a browser to inspect the static report.
 
+![Website Intelligence Sentinel static health dashboard](docs/assets/wis-dashboard-preview.png)
+
 ### 3. Add WIS to your own website with Claude Code
 
 From your website repository root, install `wis-oss` directly from GitHub (avoiding the unrelated legacy `wis` npm package) and initialize the Claude Code kit:
