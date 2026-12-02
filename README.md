@@ -98,6 +98,16 @@ A change is only marked `CLOSED_VERIFIED` when verification checks pass against 
 - [Contributing Guidelines](CONTRIBUTING.md)
 - [Security Policy](SECURITY.md)
 
+## Acknowledgments and Related Projects
+
+WIS builds on ideas, audit patterns, and connector workflows inspired by several open-source projects in the SEO, AEO/GEO, and frontend quality ecosystem:
+
+- [SEOmator (`seo-skills/seo-audit-skill`)](https://github.com/seo-skills/seo-audit-skill) for technical SEO audit structure and rule coverage.
+- [GEO Optimizer (`Auriti-Labs/geo-optimizer-skill`)](https://github.com/Auriti-Labs/geo-optimizer-skill) for GEO/AEO scoring and `llms.txt` checks.
+- [Claude-SEO (`AgriciDaniel/claude-seo`)](https://github.com/AgriciDaniel/claude-seo) for agentic SEO/GEO checks and AI crawler matrices.
+- [Impeccable (`pbakaus/impeccable`)](https://github.com/pbakaus/impeccable), [UIZZE (`uizze/uizze`)](https://github.com/uizze/uizze), and [Vercel Web Interface Guidelines (`vercel-labs/web-interface-guidelines`)](https://github.com/vercel-labs/web-interface-guidelines) for deterministic UI, CSS, and accessibility quality rules.
+- [Firecrawl (`firecrawl/firecrawl`)](https://github.com/firecrawl/firecrawl) for optional live site crawling via the crawler connector.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
