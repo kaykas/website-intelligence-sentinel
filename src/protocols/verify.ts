@@ -7,6 +7,7 @@ import {
 } from '../contracts.js';
 
 export const MAX_VERIFY_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+export const MAX_VERIFY_REDIRECTS = 5;
 
 export interface RouteCheckResult {
   url: string;
@@ -52,6 +53,7 @@ export interface VerifySiteOptions {
 function isBlockedMetadataHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (
+    host === '0.0.0.0' ||
     host === 'metadata.google.internal' ||
     host === 'metadata.goog' ||
     host === '100.100.100.200'
@@ -64,7 +66,7 @@ function isBlockedMetadataHost(hostname: string): boolean {
   if (/^fe80:/i.test(host)) {
     return true;
   }
-  if (/^::ffff:(?:169\.254\.|a9fe:)/i.test(host)) {
+  if (/^::ffff:(?:169\.254\.|a9fe:|0\.0\.0\.0|0:0$)/i.test(host)) {
     return true;
   }
   return false;
@@ -126,7 +128,7 @@ function hasCanonicalLinkTag(html: string): boolean {
   return false;
 }
 
-async function readResponseTextCapped(res: Response, maxBytes: number): Promise<string> {
+export async function readResponseTextCapped(res: Response, maxBytes: number): Promise<string> {
   const contentLengthHeader = res.headers?.get?.('content-length');
   if (contentLengthHeader) {
     const declared = Number(contentLengthHeader);
@@ -172,26 +174,66 @@ async function readResponseTextCapped(res: Response, maxBytes: number): Promise<
   return text;
 }
 
-async function timedFetch(
+export async function safeFetchText(
   url: string,
-  timeoutMs: number,
-  maxBodyBytes: number,
-  fetchImpl: typeof fetch
-): Promise<{ status: number; text: string; elapsedMs: number }> {
-  validateVerifyTargetUrl(url);
+  options: {
+    timeoutMs?: number;
+    maxBodyBytes?: number;
+    maxRedirects?: number;
+    userAgent?: string;
+    fetchImpl?: typeof fetch;
+  } = {}
+): Promise<{ status: number; text: string; elapsedMs: number; finalUrl: string }> {
+  const timeoutMs = options.timeoutMs ?? 12_000;
+  const maxBodyBytes = options.maxBodyBytes ?? MAX_VERIFY_BODY_BYTES;
+  const maxRedirects = options.maxRedirects ?? MAX_VERIFY_REDIRECTS;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const userAgent = options.userAgent ?? 'wis-oss-verify/0.2';
+
+  let currentUrl = validateVerifyTargetUrl(url).toString();
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+
   try {
-    const res = await fetchImpl(url, {
-      signal: controller.signal,
-      headers: { 'user-agent': 'wis-oss-verify/0.1' },
-    });
-    if (res.url) {
-      validateVerifyTargetUrl(res.url);
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const res = await fetchImpl(currentUrl, {
+        signal: controller.signal,
+        redirect: 'manual',
+        headers: { 'user-agent': userAgent },
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers?.get?.('location');
+        await res.body?.cancel?.().catch(() => {});
+        if (!location) {
+          return {
+            status: res.status,
+            text: '',
+            elapsedMs: Date.now() - started,
+            finalUrl: currentUrl,
+          };
+        }
+        if (hop === maxRedirects) {
+          throw new Error(`Exceeded maximum redirect limit (${maxRedirects}).`);
+        }
+        const resolvedNext = new URL(location, currentUrl).toString();
+        currentUrl = validateVerifyTargetUrl(resolvedNext).toString();
+        continue;
+      }
+
+      if (res.url) {
+        validateVerifyTargetUrl(res.url);
+      }
+      const text = await readResponseTextCapped(res, maxBodyBytes);
+      return {
+        status: res.status,
+        text,
+        elapsedMs: Date.now() - started,
+        finalUrl: currentUrl,
+      };
     }
-    const text = await readResponseTextCapped(res, maxBodyBytes);
-    return { status: res.status, text, elapsedMs: Date.now() - started };
+    throw new Error(`Exceeded maximum redirect limit (${maxRedirects}).`);
   } finally {
     clearTimeout(timer);
   }
@@ -216,7 +258,7 @@ export async function verifyLiveSite(
     const normalizedRoute = route.startsWith('/') ? route : `/${route}`;
     const targetUrl = `${normalizedBase}${normalizedRoute}`;
     try {
-      const res = await timedFetch(targetUrl, timeoutMs, maxBodyBytes, fetchImpl);
+      const res = await safeFetchText(targetUrl, { timeoutMs, maxBodyBytes, fetchImpl });
       const titleMatch = res.text.match(/<title[^>]{0,200}>([\s\S]{1,300}?)<\/title>/i);
       const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : null;
       const hasMetaDescription = hasMetaDescriptionTag(res.text);
@@ -263,7 +305,7 @@ export async function verifyLiveSite(
   // 2. Check /robots.txt
   const robotsUrl = `${normalizedBase}/robots.txt`;
   try {
-    const res = await timedFetch(robotsUrl, timeoutMs, maxBodyBytes, fetchImpl);
+    const res = await safeFetchText(robotsUrl, { timeoutMs, maxBodyBytes, fetchImpl });
     const ok = res.status === 200 && res.text.trim().length > 0;
     checks.push({
       url: robotsUrl,
@@ -290,7 +332,7 @@ export async function verifyLiveSite(
   // 3. Check /llms.txt
   const llmsUrl = `${normalizedBase}/llms.txt`;
   try {
-    const res = await timedFetch(llmsUrl, timeoutMs, maxBodyBytes, fetchImpl);
+    const res = await safeFetchText(llmsUrl, { timeoutMs, maxBodyBytes, fetchImpl });
     const hasHeading = /^#\s+\S/m.test(res.text);
     const ok = res.status === 200 && hasHeading;
     checks.push({

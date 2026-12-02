@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -5,12 +6,17 @@ import { createStarterConfig, loadConfig } from './config.js';
 import { createConnectors } from './connectors/index.js';
 import { appendReceipt, createLaneResult, getLedgerPath, readReceipts } from './contracts.js';
 import { startMcpStdioServer } from './mcp-server.js';
-import { auditAeoSubstrate, initAeoSubstrate } from './protocols/aeo-geo.js';
+import { auditAeoSubstrate, initAeoSubstrate, writeSitemapXml } from './protocols/aeo-geo.js';
 import { writeDashboardHtml } from './protocols/dashboard.js';
-import { getDefaultGateTargets, runQualityGates } from './protocols/quality-gates.js';
+import {
+  getDefaultGateTargets,
+  runQualityGates,
+  type QualityGateReport,
+} from './protocols/quality-gates.js';
 import { runSeoAudit } from './protocols/seo-audit.js';
 import { discoverTopicOpportunities } from './protocols/topics.js';
 import { verifyLiveSite } from './protocols/verify.js';
+import { WIS_VERSION } from './version.js';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -33,6 +39,8 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     'public',
     'routes',
     'out',
+    'complete',
+    'dismiss',
   ]);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -70,18 +78,28 @@ function getStringFlag(flags: Record<string, string | boolean>, key: string): st
   return typeof val === 'string' && val.trim() ? val.trim() : undefined;
 }
 
+function parseCsvFlagList(raw: string | undefined): string[] | undefined {
+  if (!raw) return undefined;
+  const items = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return items.length > 0 ? items : undefined;
+}
+
 function printHelp(): void {
-  console.log(`WIS (Website Intelligence Sentinel) CLI v0.1.0
+  console.log(`WIS (Website Intelligence Sentinel) CLI v${WIS_VERSION}
 
 Usage:
   wis <command> [options]
 
 Commands:
-  init       Create wis.config.json (add --claude to install Claude Code commands and CLAUDE.md)
+  init       Create wis.config.json (add --claude to install Claude Code commands, CLAUDE.md, and .mcp.json)
   audit      Run technical SEO + AEO/GEO substrate audit on a local site repository
-  topics     Discover prioritized content and SEO topic opportunities (supports --gsc <csv>)
-  gate       Run fail-closed anti-AI copy gate (34+ tells) and design-tells gate (20 checks)
-  aeo-init   Generate public/llms.txt, public/llms-full.txt, and train-vs-cite robots.txt
+  topics     Discover prioritized content and SEO topic opportunities (--gsc <csv>, --complete <slug>, --dismiss <slug>)
+  gate       Run fail-closed anti-AI copy gate (34+ tells) and design-tells gate (20 checks; supports --fix and --staged)
+  aeo-init   Generate public/llms.txt, public/llms-full.txt, and train-vs-cite robots.txt (add --with-sitemap for sitemap.xml)
+  sitemap    Generate public/sitemap.xml from discovered routes and canonical URLs
   verify     Verify a live or preview URL and emit an honest LaneResultV1 receipt
   dashboard  Generate a self-contained static HTML dashboard (wis-dashboard.html)
   mcp        Start the JSON-RPC 2.0 stdio MCP server for Claude Code, Cursor, or Claude Desktop
@@ -130,6 +148,64 @@ function ensureGitignoreEntries(
   const suffix = `${sep}\n# WIS local state and generated dashboard\n${missing.join('\n')}\n`;
   fs.writeFileSync(gitignorePath, `${existing}${suffix}`, 'utf8');
   return 'updated';
+}
+
+function ensureMcpJsonWisEntry(targetDir: string, force: boolean): 'created' | 'updated' | 'unchanged' {
+  const mcpJsonDest = path.join(targetDir, '.mcp.json');
+  const wisEntry = {
+    command: 'node',
+    args: ['./node_modules/wis-oss/bin/wis.mjs', 'mcp', '--dir', '.'],
+  };
+
+  if (!fs.existsSync(mcpJsonDest)) {
+    fs.writeFileSync(
+      mcpJsonDest,
+      `${JSON.stringify({ mcpServers: { wis: wisEntry } }, null, 2)}\n`,
+      'utf8'
+    );
+    return 'created';
+  }
+
+  try {
+    const parsed = JSON.parse(fs.readFileSync(mcpJsonDest, 'utf8')) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const rootObj = parsed as Record<string, unknown>;
+      const serversObj =
+        rootObj.mcpServers &&
+        typeof rootObj.mcpServers === 'object' &&
+        !Array.isArray(rootObj.mcpServers)
+          ? (rootObj.mcpServers as Record<string, unknown>)
+          : {};
+
+      if (serversObj.wis && !force) {
+        return 'unchanged';
+      }
+
+      const merged = {
+        ...rootObj,
+        mcpServers: {
+          ...serversObj,
+          wis: wisEntry,
+        },
+      };
+      fs.writeFileSync(mcpJsonDest, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
+      return 'updated';
+    }
+  } catch {
+    if (!force) {
+      return 'unchanged';
+    }
+  }
+
+  if (force) {
+    fs.writeFileSync(
+      mcpJsonDest,
+      `${JSON.stringify({ mcpServers: { wis: wisEntry } }, null, 2)}\n`,
+      'utf8'
+    );
+    return 'updated';
+  }
+  return 'unchanged';
 }
 
 function copyClaudeKit(targetDir: string, force: boolean): { created: string[]; updated: string[] } {
@@ -184,21 +260,34 @@ function copyClaudeKit(targetDir: string, force: boolean): { created: string[]; 
     }
   }
 
-  const mcpJsonDest = path.join(targetDir, '.mcp.json');
-  if (!fs.existsSync(mcpJsonDest) || force) {
-    const mcpSnippet = {
-      mcpServers: {
-        wis: {
-          command: 'node',
-          args: ['./node_modules/wis-oss/bin/wis.mjs', 'mcp', '--dir', '.'],
-        },
-      },
-    };
-    fs.writeFileSync(mcpJsonDest, `${JSON.stringify(mcpSnippet, null, 2)}\n`, 'utf8');
+  const mcpStatus = ensureMcpJsonWisEntry(targetDir, force);
+  if (mcpStatus === 'created') {
     created.push('.mcp.json');
+  } else if (mcpStatus === 'updated') {
+    updated.push('.mcp.json (merged wis server)');
   }
 
   return { created, updated };
+}
+
+function getGitStagedFiles(repoDir: string): string[] {
+  let stdout: string;
+  try {
+    stdout = execFileSync('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    throw new Error('`wis gate --staged` requires a Git repository with `git` installed.');
+  }
+
+  return stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((rel) => path.resolve(repoDir, rel))
+    .filter((abs) => fs.existsSync(abs));
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -206,7 +295,7 @@ export async function main(argv: string[]): Promise<number> {
   const command = positionals[0];
 
   if (flags.version) {
-    console.log('wis-oss 0.1.0');
+    console.log(`wis-oss ${WIS_VERSION}`);
     return 0;
   }
   if (!command || flags.help || command === 'help') {
@@ -333,10 +422,15 @@ export async function main(argv: string[]): Promise<number> {
         const limitStr = getStringFlag(flags, 'limit');
         const limit = limitStr ? Number(limitStr) : undefined;
         const ledgerFlag = getStringFlag(flags, 'ledger');
+        const markPublished = parseCsvFlagList(getStringFlag(flags, 'complete'));
+        const markDismissed = parseCsvFlagList(getStringFlag(flags, 'dismiss'));
+
         const report = discoverTopicOpportunities(rootDir, config, {
           queries,
           limit: limit && Number.isFinite(limit) ? limit : undefined,
           ledgerPath: ledgerFlag ? path.resolve(ledgerFlag) : undefined,
+          markPublished,
+          markDismissed,
         });
 
         if (flags.record === true) {
@@ -359,12 +453,19 @@ export async function main(argv: string[]): Promise<number> {
           console.log(JSON.stringify(report, null, 2));
         } else {
           console.log(`WIS Topics: ${config.siteName} (${report.queriesAnalyzed} queries analyzed, ${report.existingPagesCount} pages inventoried)`);
+          if (markPublished?.length) {
+            console.log(`  Marked published : ${markPublished.join(', ')}`);
+          }
+          if (markDismissed?.length) {
+            console.log(`  Marked dismissed : ${markDismissed.join(', ')}`);
+          }
           for (const opp of report.opportunities) {
             const metricTag = opp.metrics
               ? ` | ${opp.metrics.impressions} imp, pos ${opp.metrics.position}, ${(opp.metrics.ctr * 100).toFixed(1)}% CTR`
               : '';
             console.log(`  [P${opp.priority}] (${opp.category}) ${opp.title}${metricTag}`);
-            console.log(`       Route: ${opp.targetRoute} | Action: ${opp.suggestedAction}`);
+            console.log(`       Slug: ${opp.slug} | Route: ${opp.targetRoute}`);
+            console.log(`       Action: ${opp.suggestedAction}`);
           }
         }
         return 0;
@@ -373,21 +474,48 @@ export async function main(argv: string[]): Promise<number> {
       case 'gate': {
         const { config, rootDir } = loadConfig(targetDir, explicitConfig);
         const targetArgs = positionals.slice(1);
-        const targets =
-          targetArgs.length > 0
-            ? targetArgs.map((p) => path.resolve(p))
-            : getDefaultGateTargets(rootDir);
-
         const copyEnabled = flags['design-only'] === true ? false : config.qualityGates.copyEnabled;
         const designEnabled = flags['copy-only'] === true ? false : config.qualityGates.designEnabled;
-        const report = runQualityGates(targets, {
-          copy: copyEnabled,
-          design: designEnabled,
-          fix: flags.fix === true,
-          maxUppercaseRules: config.qualityGates.maxUppercaseRules,
-          ignorePaths: config.qualityGates.ignorePaths,
-          baseDir: targetArgs.length > 0 ? process.cwd() : rootDir,
-        });
+
+        let report: QualityGateReport;
+        if (flags.staged === true) {
+          const stagedTargets = getGitStagedFiles(rootDir);
+          report =
+            stagedTargets.length === 0
+              ? {
+                  apiVersion: 1,
+                  type: 'wis.quality_gate.v1',
+                  pass: true,
+                  filesChecked: 0,
+                  filesFixed: 0,
+                  totalFindings: 0,
+                  copyFindings: 0,
+                  designFindings: 0,
+                  results: [],
+                }
+              : runQualityGates(stagedTargets, {
+                  copy: copyEnabled,
+                  design: designEnabled,
+                  fix: flags.fix === true,
+                  maxUppercaseRules: config.qualityGates.maxUppercaseRules,
+                  ignorePaths: config.qualityGates.ignorePaths,
+                  baseDir: rootDir,
+                });
+        } else {
+          const targets =
+            targetArgs.length > 0
+              ? targetArgs.map((p) => path.resolve(p))
+              : getDefaultGateTargets(rootDir);
+
+          report = runQualityGates(targets, {
+            copy: copyEnabled,
+            design: designEnabled,
+            fix: flags.fix === true,
+            maxUppercaseRules: config.qualityGates.maxUppercaseRules,
+            ignorePaths: config.qualityGates.ignorePaths,
+            baseDir: targetArgs.length > 0 ? process.cwd() : rootDir,
+          });
+        }
 
         if (flags.record === true) {
           const receipt = createLaneResult({
@@ -402,6 +530,7 @@ export async function main(argv: string[]): Promise<number> {
               filesChecked: report.filesChecked,
               copyFindings: report.copyFindings,
               designFindings: report.designFindings,
+              stagedOnly: flags.staged === true,
             },
             failureReason: report.pass ? undefined : `${report.totalFindings} anti-AI copy/design tell(s) detected.`,
           });
@@ -438,6 +567,7 @@ export async function main(argv: string[]): Promise<number> {
           publicDirOverride: getStringFlag(flags, 'public'),
           force: flags.force === true,
           dryRun: flags['dry-run'] === true,
+          includeSitemap: flags['with-sitemap'] === true,
         });
 
         if (asJson) {
@@ -454,6 +584,28 @@ export async function main(argv: string[]): Promise<number> {
           for (const s of result.skipped) {
             console.log(`  = ${s} (already exists; pass --force to overwrite)`);
           }
+        }
+        return 0;
+      }
+
+      case 'sitemap': {
+        const { config, rootDir } = loadConfig(targetDir, explicitConfig);
+        const result = writeSitemapXml(rootDir, config, {
+          publicDirOverride: getStringFlag(flags, 'public'),
+          force: flags.force === true,
+          dryRun: flags['dry-run'] === true,
+        });
+
+        if (asJson) {
+          console.log(JSON.stringify(result, null, 2));
+        } else if (!result.written) {
+          console.log(
+            `WIS Sitemap skipped: ${result.path} already exists (${result.urlCount} URLs; pass --force to overwrite).`
+          );
+        } else if (result.dryRun) {
+          console.log(`WIS Sitemap (dry-run): would write ${result.path} (${result.urlCount} URLs).`);
+        } else {
+          console.log(`WIS Sitemap written: ${result.path} (${result.urlCount} URLs).`);
         }
         return 0;
       }

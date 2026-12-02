@@ -43,9 +43,20 @@ export interface SeoAuditReport {
 const MAX_SCAN_FILE_BYTES = 512 * 1024;
 const MAX_AVG_LINE_LENGTH = 4000;
 
-const PAGE_EXTENSIONS = new Set(['.html', '.htm', '.jsx', '.tsx', '.mdx', '.md', '.astro']);
+const PAGE_EXTENSIONS = new Set([
+  '.html',
+  '.htm',
+  '.jsx',
+  '.tsx',
+  '.mdx',
+  '.md',
+  '.astro',
+  '.svelte',
+  '.svx',
+]);
 const APP_ROUTER_PAGE_EXTENSIONS = new Set(['.tsx', '.jsx', '.mdx']);
 const PAGES_ROUTER_EXTENSIONS = new Set(['.tsx', '.jsx', '.mdx', '.astro', '.html', '.htm']);
+const SVELTEKIT_PAGE_EXTENSIONS = new Set(['.svelte', '.svx', '.md']);
 const HTML_EXTENSIONS = new Set(['.html', '.htm']);
 
 const NON_PAGE_DIRS = new Set(['components', 'lib', 'utils', 'hooks', 'layouts', 'styles']);
@@ -129,6 +140,16 @@ function isFrameworkPageFile(relPosix: string, ext: string): boolean {
     return baseName === 'page' && APP_ROUTER_PAGE_EXTENSIONS.has(ext);
   }
 
+  // SvelteKit routes: src/routes/**/+page.{svelte,svx,md} or routes/**/+page.{svelte,svx,md}
+  const inSvelteRoutes =
+    segments[0] === 'routes' || (segments[0] === 'src' && segments[1] === 'routes');
+  if (inSvelteRoutes) {
+    if (segments.includes('api') || segments.some((s) => NON_PAGE_DIRS.has(s))) {
+      return false;
+    }
+    return baseName === '+page' && SVELTEKIT_PAGE_EXTENSIONS.has(ext);
+  }
+
   // Next.js Pages Router & Astro pages: pages/** or src/pages/**
   const inPagesRouter =
     segments[0] === 'pages' || (segments[0] === 'src' && segments[1] === 'pages');
@@ -148,8 +169,8 @@ function isFrameworkPageFile(relPosix: string, ext: string): boolean {
     return false;
   }
 
-  // Skip .astro files outside src/pages or pages
-  if (ext === '.astro') {
+  // Skip .astro / .svelte / .svx files outside framework route folders
+  if (ext === '.astro' || ext === '.svelte' || ext === '.svx') {
     return false;
   }
 
@@ -176,16 +197,21 @@ export function discoverSitePageFiles(rootDir: string, config: WisConfig): strin
   const hasPagesDir =
     fs.existsSync(path.join(resolvedRoot, 'pages')) ||
     fs.existsSync(path.join(resolvedRoot, 'src', 'pages'));
+  const hasSvelteRoutesDir =
+    fs.existsSync(path.join(resolvedRoot, 'routes')) ||
+    fs.existsSync(path.join(resolvedRoot, 'src', 'routes'));
 
   const addIfEligible = (absFile: string): void => {
     const ext = path.extname(absFile).toLowerCase();
     const relPosix = path.relative(resolvedRoot, absFile).split(path.sep).join('/');
     if (!isFrameworkPageFile(relPosix, ext)) return;
 
-    // If a repo uses Next.js src/app or Astro/Next src/pages, avoid treating loose helper TSX/JSX in src/ root as pages
-    if ((hasAppDir || hasPagesDir) && relPosix.startsWith('src/')) {
+    // If a repo uses Next.js src/app, Astro/Next src/pages, or SvelteKit src/routes, avoid treating loose helper TSX/JSX in src/ root as pages
+    if ((hasAppDir || hasPagesDir || hasSvelteRoutesDir) && relPosix.startsWith('src/')) {
       const isUnderFrameworkDir =
-        relPosix.startsWith('src/app/') || relPosix.startsWith('src/pages/');
+        relPosix.startsWith('src/app/') ||
+        relPosix.startsWith('src/pages/') ||
+        relPosix.startsWith('src/routes/');
       if (!isUnderFrameworkDir && (ext === '.tsx' || ext === '.jsx')) {
         return;
       }
@@ -230,10 +256,12 @@ export function inferRouteFromFile(filePath: string, rootDir: string, config: Wi
 
   // Strip longest matching framework or contentDir prefix first
   const prefixes = [
-    'src/app/',
+    'src/routes/',
     'src/pages/',
-    'app/',
+    'src/app/',
+    'routes/',
     'pages/',
+    'app/',
     ...config.contentDirs
       .map((d) => d.replace(/^\/+|\/+$/g, ''))
       .filter((d) => d && d !== '.')
@@ -247,10 +275,10 @@ export function inferRouteFromFile(filePath: string, rootDir: string, config: Wi
     }
   }
 
-  // Strip Next.js route group segments like (marketing)/
+  // Strip Next.js and SvelteKit route group segments like (marketing)/
   stripped = stripped.replace(/(^|\/)\([^/]+\)(?=\/|$)/g, '$1').replace(/^\/+/, '');
-  stripped = stripped.replace(/\.(html|htm|tsx|jsx|mdx|md|astro)$/i, '');
-  stripped = stripped.replace(/(^|\/)(index|page)$/i, '$1');
+  stripped = stripped.replace(/\.(html|htm|tsx|jsx|mdx|md|astro|svelte|svx)$/i, '');
+  stripped = stripped.replace(/(^|\/)(index|page|\+page)$/i, '$1');
   stripped = stripped.replace(/\/+$/, '');
   return stripped ? `/${stripped}` : '/';
 }
@@ -397,28 +425,72 @@ function extractJsonLdTypes(text: string): string[] {
   return types;
 }
 
-function extractInternalLinks(text: string): string[] {
-  const links: string[] = [];
-  const anchorRe = /<a\b([^>]{1,500})>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = anchorRe.exec(text)) !== null) {
-    const attrs = parseTagAttributes(match[1]);
-    const href = attrs.href?.trim();
-    if (
-      !href ||
-      href.startsWith('#') ||
-      href.startsWith('http://') ||
-      href.startsWith('https://') ||
-      href.startsWith('mailto:') ||
-      href.startsWith('tel:') ||
-      href.startsWith('javascript:') ||
-      href.startsWith('{')
-    ) {
-      continue;
-    }
-    links.push(href);
+function isInternalCandidateHref(href: string | undefined): href is string {
+  if (!href) return false;
+  const trimmed = href.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('#') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('mailto:') ||
+    trimmed.startsWith('tel:') ||
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('javascript:') ||
+    trimmed.startsWith('{')
+  ) {
+    return false;
   }
-  return links;
+  return true;
+}
+
+function extractInternalLinks(text: string, ext: string): string[] {
+  const links: string[] = [];
+  // Match both HTML <a href="..."> and JSX/Astro/Svelte <Link href="...">
+  const tagRe = /<(?:a|Link)\b([^>]{1,500})>/g;
+  const htmlAnchorRe = /<a\b([^>]{1,500})>/gi;
+
+  const seenTags = new Set<number>();
+  for (const re of [htmlAnchorRe, tagRe]) {
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(text)) !== null) {
+      if (seenTags.has(match.index)) continue;
+      seenTags.add(match.index);
+      const attrs = parseTagAttributes(match[1]);
+      const href = attrs.href?.trim();
+      if (isInternalCandidateHref(href)) {
+        links.push(href);
+      }
+    }
+  }
+
+  // Also extract Markdown links [label](/path) in .md / .mdx / .svx files (skipping images ![...] and code fences)
+  if (ext === '.md' || ext === '.mdx' || ext === '.svx') {
+    let fence: string | null = null;
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trimStart();
+      const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+      if (fenceMatch) {
+        if (!fence) fence = fenceMatch[1][0];
+        else if (fenceMatch[1][0] === fence) fence = null;
+        continue;
+      }
+      if (fence) continue;
+
+      const withoutInlineCode = line.replace(/`[^`]{0,300}`/g, ' ');
+      const mdLinkRe = /(?<!\!)\[[^\]]{1,200}\]\(([^)\s"']{1,300})(?:\s+["'][^"']{0,200}["'])?\)/g;
+      let mdMatch: RegExpExecArray | null;
+      while ((mdMatch = mdLinkRe.exec(withoutInlineCode)) !== null) {
+        const href = mdMatch[1]?.trim();
+        if (isInternalCandidateHref(href)) {
+          links.push(href);
+        }
+      }
+    }
+  }
+
+  return Array.from(new Set(links));
 }
 
 function resolveLocalLinkExists(
@@ -508,7 +580,7 @@ export function runSeoAudit(rootDir: string, config: WisConfig): SeoAuditReport 
     const canonical = extractCanonical(text, frontmatter);
     const headings = extractHeadings(text, ext);
     const h1s = headings.filter((h) => h.level === 1).map((h) => h.text);
-    const internalLinks = extractInternalLinks(text);
+    const internalLinks = extractInternalLinks(text, ext);
     const jsonLdTypes = extractJsonLdTypes(text);
 
     const brokenLocalLinks = internalLinks.filter(
@@ -572,6 +644,14 @@ export function runSeoAudit(rootDir: string, config: WisConfig): SeoAuditReport 
         file: relFile,
         message: 'Page is missing a canonical link tag.',
         action: `Add <link rel="canonical" href="${config.siteUrl}${route === '/' ? '/' : route}">.`,
+      });
+    } else if (!/^https?:\/\//i.test(canonical)) {
+      findings.push({
+        severity: 'warning',
+        code: 'relative_canonical',
+        file: relFile,
+        message: `Canonical tag "${canonical}" is relative rather than an absolute URL.`,
+        action: `Use a full absolute canonical URL starting with ${config.siteUrl}.`,
       });
     }
 

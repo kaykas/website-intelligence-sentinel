@@ -3,12 +3,15 @@ import type { Readable, Writable } from 'node:stream';
 import { isPathInsideRoot, loadConfig } from './config.js';
 import { createConnectors } from './connectors/index.js';
 import { getLedgerPath, readReceipts } from './contracts.js';
-import { auditAeoSubstrate } from './protocols/aeo-geo.js';
+import { auditAeoSubstrate, initAeoSubstrate } from './protocols/aeo-geo.js';
 import { writeDashboardHtml } from './protocols/dashboard.js';
 import { getDefaultGateTargets, runQualityGates } from './protocols/quality-gates.js';
 import { runSeoAudit } from './protocols/seo-audit.js';
 import { discoverTopicOpportunities } from './protocols/topics.js';
 import { validateVerifyTargetUrl, verifyLiveSite } from './protocols/verify.js';
+import { WIS_VERSION } from './version.js';
+
+export const MAX_MCP_MESSAGE_BYTES = 4 * 1024 * 1024; // 4 MB
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -73,7 +76,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'wis_topics',
     description:
-      'Discover prioritized content and SEO topic opportunities from local page inventory and optional GSC CSV export.',
+      'Discover prioritized content and SEO topic opportunities from local page inventory and optional GSC CSV export, or update topic ledger status.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -83,6 +86,16 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           description: 'Optional path to Google Search Console CSV export inside the project root.',
         },
         limit: { type: 'number', description: 'Maximum number of opportunities to return.' },
+        markPublished: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional topic slugs to mark as published in the deduplication ledger.',
+        },
+        markDismissed: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional topic slugs to dismiss from future topic queues.',
+        },
       },
     },
   },
@@ -117,6 +130,33 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         dir: { type: 'string', description: 'Path to site repository root.' },
+      },
+    },
+  },
+  {
+    name: 'wis_aeo_init',
+    description:
+      'Scaffold or preview AEO/GEO substrate files (llms.txt, llms-full.txt, train-vs-cite robots.txt, and optional sitemap.xml) inside the project public directory.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dir: { type: 'string', description: 'Path to site repository root.' },
+        publicDir: {
+          type: 'string',
+          description: 'Optional override for public output directory inside the project root.',
+        },
+        includeSitemap: {
+          type: 'boolean',
+          description: 'Also generate sitemap.xml from discovered canonical routes.',
+        },
+        force: {
+          type: 'boolean',
+          description: 'Overwrite existing substrate files when true.',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: 'Return generated file previews without writing to disk.',
+        },
       },
     },
   },
@@ -199,6 +239,13 @@ export async function handleMcpToolCall(
         csvPath = containedCsv;
       }
 
+      const markPublished = Array.isArray(args.markPublished)
+        ? args.markPublished.filter((s): s is string => typeof s === 'string')
+        : undefined;
+      const markDismissed = Array.isArray(args.markDismissed)
+        ? args.markDismissed.filter((s): s is string => typeof s === 'string')
+        : undefined;
+
       const { config, rootDir } = loadConfig(baseDir);
       const connectors = createConnectors(config);
       const queries = await connectors.searchConsole.fetchQueries({
@@ -208,6 +255,8 @@ export async function handleMcpToolCall(
       const report = discoverTopicOpportunities(rootDir, config, {
         queries,
         limit: typeof args.limit === 'number' ? args.limit : undefined,
+        markPublished,
+        markDismissed,
       });
       return {
         content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
@@ -249,6 +298,32 @@ export async function handleMcpToolCall(
       const report = auditAeoSubstrate(rootDir, config);
       return {
         content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+      };
+    }
+
+    case 'wis_aeo_init': {
+      let publicDirOverride: string | undefined;
+      if (typeof args.publicDir === 'string' && args.publicDir.trim()) {
+        const containedPub = resolveContainedPath(mcpRoot, baseDir, args.publicDir.trim());
+        if (!containedPub) {
+          return accessDeniedResult();
+        }
+        publicDirOverride = path.relative(baseDir, containedPub) || '.';
+      }
+
+      const { config, rootDir } = loadConfig(baseDir);
+      if (!isPathInsideRoot(mcpRoot, path.resolve(rootDir, publicDirOverride ?? config.publicDir))) {
+        return accessDeniedResult();
+      }
+
+      const result = initAeoSubstrate(rootDir, config, {
+        publicDirOverride,
+        force: args.force === true,
+        dryRun: args.dryRun === true,
+        includeSitemap: args.includeSitemap === true,
+      });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
       };
     }
 
@@ -389,7 +464,7 @@ export async function handleJsonRpcMessage(
             },
             serverInfo: {
               name: 'wis-oss',
-              version: '0.1.0',
+              version: WIS_VERSION,
             },
           },
         };
@@ -450,10 +525,11 @@ export async function handleJsonRpcMessage(
 }
 
 export function startMcpStdioServer(
-  options: McpHandlerOptions & { input?: Readable; output?: Writable } = {}
+  options: McpHandlerOptions & { input?: Readable; output?: Writable; maxMessageBytes?: number } = {}
 ): Promise<void> {
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
+  const maxMessageBytes = options.maxMessageBytes ?? MAX_MCP_MESSAGE_BYTES;
 
   return new Promise((resolve) => {
     let buffer = Buffer.alloc(0);
@@ -493,26 +569,83 @@ export function startMcpStdioServer(
 
     const drainBuffer = (): void => {
       while (buffer.length > 0) {
-        const asText = buffer.toString('utf8');
-        if (asText.startsWith('Content-Length:')) {
+        // Trim leading CR/LF whitespace between frames
+        let wsIdx = 0;
+        while (wsIdx < buffer.length && (buffer[wsIdx] === 13 || buffer[wsIdx] === 10)) {
+          wsIdx += 1;
+        }
+        if (wsIdx > 0) {
+          buffer = buffer.subarray(wsIdx);
+          if (buffer.length === 0) return;
+        }
+
+        const headPreview = buffer.subarray(0, Math.min(buffer.length, 64)).toString('latin1');
+        if (/^(?:content-length|content-type)\s*:/i.test(headPreview)) {
           useContentLength = true;
           const headerEnd = buffer.indexOf('\r\n\r\n');
-          if (headerEnd === -1) return;
-          const headerStr = buffer.subarray(0, headerEnd).toString('utf8');
-          const match = headerStr.match(/Content-Length:\s*(\d+)/i);
+          if (headerEnd === -1) {
+            if (buffer.length > 8192) {
+              buffer = Buffer.alloc(0);
+              writeResponse({
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32600, message: 'Invalid Request: oversized MCP header block.' },
+              });
+            }
+            return;
+          }
+          const headerStr = buffer.subarray(0, headerEnd).toString('latin1');
+          const match = headerStr.match(/content-length\s*:\s*(\d+)/i);
           if (!match) {
             buffer = buffer.subarray(headerEnd + 4);
             continue;
           }
           const contentLen = Number(match[1]);
+          if (!Number.isFinite(contentLen) || contentLen < 0 || contentLen > maxMessageBytes) {
+            buffer = Buffer.alloc(0);
+            writeResponse({
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: -32600,
+                message: `Invalid Request: Content-Length exceeds ${maxMessageBytes} bytes.`,
+              },
+            });
+            return;
+          }
           const bodyStart = headerEnd + 4;
           if (buffer.length < bodyStart + contentLen) return;
           const body = buffer.subarray(bodyStart, bodyStart + contentLen).toString('utf8');
           buffer = buffer.subarray(bodyStart + contentLen);
           processing = processing.then(() => dispatchRaw(body));
         } else {
-          const nlIdx = buffer.indexOf('\n');
-          if (nlIdx === -1) return;
+          const nlIdx = buffer.indexOf(10); // '\n'
+          if (nlIdx === -1) {
+            if (buffer.length > maxMessageBytes) {
+              buffer = Buffer.alloc(0);
+              writeResponse({
+                jsonrpc: '2.0',
+                id: null,
+                error: {
+                  code: -32600,
+                  message: `Invalid Request: message exceeds ${maxMessageBytes} bytes.`,
+                },
+              });
+            }
+            return;
+          }
+          if (nlIdx > maxMessageBytes) {
+            buffer = buffer.subarray(nlIdx + 1);
+            writeResponse({
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: -32600,
+                message: `Invalid Request: message exceeds ${maxMessageBytes} bytes.`,
+              },
+            });
+            continue;
+          }
           const line = buffer.subarray(0, nlIdx).toString('utf8');
           buffer = buffer.subarray(nlIdx + 1);
           processing = processing.then(() => dispatchRaw(line));
@@ -527,10 +660,12 @@ export function startMcpStdioServer(
     });
 
     input.on('end', () => {
-      if (buffer.length > 0) {
+      if (buffer.length > 0 && buffer.length <= maxMessageBytes) {
         const tail = buffer.toString('utf8');
         buffer = Buffer.alloc(0);
         processing = processing.then(() => dispatchRaw(tail));
+      } else {
+        buffer = Buffer.alloc(0);
       }
       processing.finally(() => resolve());
     });

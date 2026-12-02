@@ -59,7 +59,7 @@ function createMcpClient(args = []) {
   };
 }
 
-test('MCP stdio server handles initialize, tools/list, and all 6 tools/call requests inside project root', async () => {
+test('MCP stdio server handles initialize, tools/list, and all 7 tools/call requests inside project root', async () => {
   const studioSrc = path.resolve('examples/studio-site');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wis-mcp-'));
   fs.cpSync(studioSrc, tmp, { recursive: true });
@@ -102,6 +102,7 @@ test('MCP stdio server handles initialize, tools/list, and all 6 tools/call requ
     const toolNames = listed.result.tools.map((t) => t.name).sort();
     assert.deepEqual(toolNames, [
       'wis_aeo_check',
+      'wis_aeo_init',
       'wis_audit',
       'wis_dashboard',
       'wis_gate',
@@ -122,6 +123,14 @@ test('MCP stdio server handles initialize, tools/list, and all 6 tools/call requ
     });
     const aeoPayload = JSON.parse(aeoRes.result.content[0].text);
     assert.equal(aeoPayload.hasLlmsTxt, true);
+
+    const aeoInitRes = await client.request('tools/call', {
+      name: 'wis_aeo_init',
+      arguments: { dir: '.', dryRun: true, includeSitemap: true, force: true },
+    });
+    const aeoInitPayload = JSON.parse(aeoInitRes.result.content[0].text);
+    assert.equal(aeoInitPayload.dryRun, true);
+    assert.equal(aeoInitPayload.written.length, 4);
 
     const topicsRes = await client.request('tools/call', {
       name: 'wis_topics',

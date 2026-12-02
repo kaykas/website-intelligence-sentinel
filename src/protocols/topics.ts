@@ -143,6 +143,34 @@ export interface TopicDiscoveryOptions {
   ledgerPath?: string;
   writeLedger?: boolean;
   precomputedPages?: PageSeoInventory[];
+  markPublished?: string[];
+  markDismissed?: string[];
+}
+
+export function updateTopicStatus(
+  ledgerPath: string,
+  slug: string,
+  status: TopicLedgerEntry['status'],
+  category: OpportunityCategory = 'cluster-gap'
+): TopicLedgerEntry {
+  const normalizedSlug = slug.trim();
+  if (!normalizedSlug) {
+    throw new Error('Topic slug must be non-empty.');
+  }
+  const ledger = loadLedger(ledgerPath);
+  const now = new Date().toISOString();
+  const existing = ledger.entries[normalizedSlug];
+  const updated: TopicLedgerEntry = {
+    slug: normalizedSlug,
+    firstSeenAt: existing?.firstSeenAt ?? now,
+    lastSeenAt: now,
+    status,
+    category: existing?.category ?? category,
+  };
+  ledger.entries[normalizedSlug] = updated;
+  ledger.updatedAt = now;
+  saveLedger(ledgerPath, ledger);
+  return updated;
 }
 
 export function discoverTopicOpportunities(
@@ -157,6 +185,32 @@ export function discoverTopicOpportunities(
     options.ledgerPath ?? path.join(resolvedRoot, config.stateDir, 'topics-ledger.json');
   const ledger = loadLedger(ledgerPath);
   const now = new Date().toISOString();
+
+  for (const pubSlug of options.markPublished ?? []) {
+    const clean = pubSlug.trim();
+    if (!clean) continue;
+    const prev = ledger.entries[clean];
+    ledger.entries[clean] = {
+      slug: clean,
+      firstSeenAt: prev?.firstSeenAt ?? now,
+      lastSeenAt: now,
+      status: 'published',
+      category: prev?.category ?? 'cluster-gap',
+    };
+  }
+
+  for (const disSlug of options.markDismissed ?? []) {
+    const clean = disSlug.trim();
+    if (!clean) continue;
+    const prev = ledger.entries[clean];
+    ledger.entries[clean] = {
+      slug: clean,
+      firstSeenAt: prev?.firstSeenAt ?? now,
+      lastSeenAt: now,
+      status: 'dismissed',
+      category: prev?.category ?? 'cluster-gap',
+    };
+  }
 
   const candidates: Omit<TopicOpportunity, 'isNew'>[] = [];
   const seenSlugs = new Set<string>();

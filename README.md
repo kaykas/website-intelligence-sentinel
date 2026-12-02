@@ -45,7 +45,7 @@ This creates (or appends to):
 - `.gitignore`: ensures `.wis/` and `wis-dashboard.html` stay untracked
 - `CLAUDE.md`: project operating rules for Claude Code (appends a WIS section if `CLAUDE.md` already exists)
 - `.claude/commands/wis-*.md`: slash commands (`/wis-audit`, `/wis-topics`, `/wis-gate`, `/wis-aeo`, `/wis-verify`, `/wis-dashboard`)
-- `.mcp.json`: stdio MCP configuration so Claude Code can invoke WIS tools directly
+- `.mcp.json`: stdio MCP configuration so Claude Code can invoke WIS tools directly (merges `mcpServers.wis` into any existing `.mcp.json`)
 
 Read the full walkthrough in [docs/CLAUDE-WORKFLOW.md](docs/CLAUDE-WORKFLOW.md).
 
@@ -53,11 +53,11 @@ Read the full walkthrough in [docs/CLAUDE-WORKFLOW.md](docs/CLAUDE-WORKFLOW.md).
 
 | Protocol | CLI command | MCP tool | What it checks or produces |
 | --- | --- | --- | --- |
-| Technical SEO Audit | `wis audit` | `wis_audit` | Page titles, meta descriptions, canonicals, H1 hierarchy, broken local links, sitemap, and `robots.txt` across Next.js App/Pages Router, Astro, and static HTML. |
-| AEO and GEO Substrate | `wis aeo-init` | `wis_aeo_check` | Audits and generates `llms.txt`, `llms-full.txt`, train-vs-cite `robots.txt`, and JSON-LD detection. |
-| Topic Discovery | `wis topics` | `wis_topics` | Inventories existing pages and scores striking-distance queries, low-CTR snippets, and missing clusters with a deduplicated ledger. |
-| Anti-AI Quality Gates | `wis gate` | `wis_gate` | Fail-closed scanner for 34+ AI writing tells (with optional prose-only `--fix` for `.md`, `.mdx`, `.txt`) and 20 deterministic UI/CSS/accessibility design tells. |
-| Post-Deploy Verification | `wis verify <url>` | `wis_verify` | Checks HTTP 200, metadata, `robots.txt`, `llms.txt`, and error-page markers, writing honest `LaneResultV1` receipts. |
+| Technical SEO Audit | `wis audit` | `wis_audit` | Page titles, meta descriptions, absolute canonicals, H1 hierarchy, broken local `<a>` / `<Link>` / Markdown links, sitemap, and `robots.txt` across Next.js, Astro, SvelteKit, and static HTML. |
+| AEO, GEO, and Sitemap Substrate | `wis aeo-init` / `wis sitemap` | `wis_aeo_check` / `wis_aeo_init` | Audits and generates `llms.txt`, `llms-full.txt`, train-vs-cite `robots.txt`, `sitemap.xml` (`--with-sitemap`), and JSON-LD detection. |
+| Topic Discovery | `wis topics` | `wis_topics` | Inventories existing pages, scores striking-distance queries, low-CTR snippets, and missing clusters, and tracks topic status (`--complete`, `--dismiss`). |
+| Anti-AI Quality Gates | `wis gate` | `wis_gate` | Fail-closed scanner for 34+ AI writing tells (with prose-only `--fix` and git pre-commit `--staged` mode) and 20 deterministic UI/CSS/accessibility design tells. |
+| Post-Deploy Verification | `wis verify <url>` | `wis_verify` | Checks HTTP 200, metadata, `robots.txt`, `llms.txt`, and error-page markers with redirect-safe SSRF protection, writing honest `LaneResultV1` receipts. |
 | Static Health Dashboard | `wis dashboard` | `wis_dashboard` | Renders a self-contained `wis-dashboard.html` report that itself passes `wis gate` with zero findings. |
 
 ## Honest Receipts (`LaneResultV1`)
@@ -70,7 +70,8 @@ A change is only marked `CLOSED_VERIFIED` when verification checks pass against 
 
 ## Documentation
 
-- [v0.1 Architecture Spec](docs/V0.1-SPEC.md)
+- [Changelog](CHANGELOG.md)
+- [Architecture Spec](docs/V0.1-SPEC.md)
 - [Claude Code and MCP Workflow](docs/CLAUDE-WORKFLOW.md)
 - [Connector SPI and Environment Variables](docs/CONNECTORS.md)
 - [Contributing Guidelines](CONTRIBUTING.md)

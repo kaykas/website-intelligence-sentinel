@@ -357,10 +357,101 @@ export function generateTrainVsCiteRobotsTxt(config: WisConfig): string {
   return lines.join('\n');
 }
 
-export function initAeoSubstrate(
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function generateSitemapXml(config: WisConfig, pages: PageSeoInventory[]): string {
+  const base = config.siteUrl.replace(/\/+$/, '');
+  const urls = new Set<string>();
+
+  for (const route of config.routes) {
+    const clean = route.startsWith('/') ? route : `/${route}`;
+    urls.add(`${base}${clean === '/' ? '/' : clean.replace(/\/+$/, '')}`);
+  }
+
+  for (const page of pages) {
+    if (page.canonical && /^https?:\/\//i.test(page.canonical.trim())) {
+      urls.add(page.canonical.trim());
+    } else {
+      const clean = page.route.startsWith('/') ? page.route : `/${page.route}`;
+      urls.add(`${base}${clean === '/' ? '/' : clean.replace(/\/+$/, '')}`);
+    }
+  }
+
+  const sortedUrls = Array.from(urls).sort((a, b) => {
+    const rootUrl = `${base}/`;
+    if (a === rootUrl) return -1;
+    if (b === rootUrl) return 1;
+    return a.localeCompare(b);
+  });
+
+  const lines: string[] = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+  ];
+  for (const loc of sortedUrls) {
+    lines.push('  <url>');
+    lines.push(`    <loc>${escapeXml(loc)}</loc>`);
+    lines.push('  </url>');
+  }
+  lines.push('</urlset>');
+  lines.push('');
+  return lines.join('\n');
+}
+
+export interface WriteSitemapResult {
+  path: string;
+  written: boolean;
+  dryRun: boolean;
+  urlCount: number;
+  xml: string;
+}
+
+export function writeSitemapXml(
   rootDir: string,
   config: WisConfig,
   options: { publicDirOverride?: string; force?: boolean; dryRun?: boolean } = {}
+): WriteSitemapResult {
+  const resolvedRoot = path.resolve(rootDir);
+  const targetPublicRel = options.publicDirOverride ?? config.publicDir;
+  if (!isPathInsideRoot(resolvedRoot, targetPublicRel)) {
+    throw new Error('publicDir must resolve inside the project root directory.');
+  }
+  const publicDir = path.resolve(resolvedRoot, targetPublicRel);
+  const seo = runSeoAudit(resolvedRoot, config);
+  const xml = generateSitemapXml(config, seo.pages);
+  const urlCount = (xml.match(/<loc>/g) ?? []).length;
+
+  const dest = path.join(publicDir, 'sitemap.xml');
+  const rel = path.relative(resolvedRoot, dest);
+
+  if (fs.existsSync(dest) && !options.force) {
+    return { path: rel, written: false, dryRun: Boolean(options.dryRun), urlCount, xml };
+  }
+
+  if (!options.dryRun) {
+    fs.mkdirSync(publicDir, { recursive: true });
+    fs.writeFileSync(dest, xml, 'utf8');
+  }
+
+  return { path: rel, written: true, dryRun: Boolean(options.dryRun), urlCount, xml };
+}
+
+export function initAeoSubstrate(
+  rootDir: string,
+  config: WisConfig,
+  options: {
+    publicDirOverride?: string;
+    force?: boolean;
+    dryRun?: boolean;
+    includeSitemap?: boolean;
+  } = {}
 ): AeoInitResult {
   const resolvedRoot = path.resolve(rootDir);
   const targetPublicRel = options.publicDirOverride ?? config.publicDir;
@@ -375,6 +466,9 @@ export function initAeoSubstrate(
     'llms-full.txt': generateLlmsFullTxt(config, seo.pages),
     'robots.txt': generateTrainVsCiteRobotsTxt(config),
   };
+  if (options.includeSitemap) {
+    artifacts['sitemap.xml'] = generateSitemapXml(config, seo.pages);
+  }
 
   const written: string[] = [];
   const skipped: string[] = [];

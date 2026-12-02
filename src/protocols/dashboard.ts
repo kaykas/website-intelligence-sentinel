@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { WisConfig } from '../config.js';
 import type { ConnectorHealth } from '../connectors/types.js';
 import type { LaneResultV1 } from '../contracts.js';
+import { WIS_VERSION } from '../version.js';
 import type { AeoAuditReport } from './aeo-geo.js';
 import type { QualityGateReport } from './quality-gates.js';
 import type { SeoAuditReport } from './seo-audit.js';
@@ -27,6 +28,14 @@ function escapeHtml(input: unknown): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function safeHttpHref(input: unknown): string {
+  const str = input === null || input === undefined ? '' : String(input).trim();
+  if (/^https?:\/\//i.test(str)) {
+    return escapeHtml(str);
+  }
+  return '#';
 }
 
 function formatTimestamp(input: unknown): string {
@@ -320,7 +329,7 @@ export function renderDashboardHtml(data: DashboardData): string {
         <h1>${escapeHtml(data.config.siteName)}</h1>
         <p class="meta-line">
           Website Intelligence Sentinel report for
-          <a href="${escapeHtml(data.config.siteUrl)}">${escapeHtml(data.config.siteUrl)}</a>
+          <a href="${safeHttpHref(data.config.siteUrl)}">${escapeHtml(data.config.siteUrl)}</a>
         </p>
       </div>
       <p class="meta-line mono">Generated ${escapeHtml(formatTimestamp(data.generatedAt))}Z</p>
@@ -425,7 +434,7 @@ export function renderDashboardHtml(data: DashboardData): string {
     </section>
 
     <footer>
-      <span>Website Intelligence Sentinel (WIS) v0.1</span>
+      <span>Website Intelligence Sentinel (WIS) v${escapeHtml(WIS_VERSION)}</span>
       <span>Zero external runtime dependencies</span>
     </footer>
   </div>

@@ -19,9 +19,9 @@ Check that these files were created or updated:
 - `.gitignore`: ignores `.wis/` and `wis-dashboard.html` automatically.
 - `CLAUDE.md`: instructs Claude Code to run audits, obey quality gates, and verify live URLs honestly (if `CLAUDE.md` already exists, WIS appends a `# Website Intelligence Sentinel (WIS)` section without overwriting your existing notes).
 - `.claude/commands/wis-*.md`: slash commands available directly in Claude Code.
-- `.mcp.json`: connects Claude Code to the `wis mcp` stdio server.
+- `.mcp.json`: connects Claude Code to the `wis mcp` stdio server (if `.mcp.json` already exists, WIS merges `mcpServers.wis` without overwriting your other MCP servers).
 
-If your pages live in a specific folder such as `app/`, `src/app/`, `pages/`, or `src/pages/`, update `contentDirs` in `wis.config.json` as needed.
+If your pages live in a specific folder such as `app/`, `src/app/`, `pages/`, `src/pages/`, or `src/routes/`, update `contentDirs` in `wis.config.json` as needed.
 
 ## 2. Run Your First Baseline Audit
 
@@ -45,17 +45,18 @@ Run:
 /wis-aeo
 ```
 
-Or directly from your terminal:
+Or directly from your terminal (add `--with-sitemap` to generate `public/sitemap.xml` at the same time, or run `npx --no-install wis sitemap` standalone):
 
 ```bash
-npx --no-install wis aeo-init
+npx --no-install wis aeo-init --with-sitemap
 ```
 
-WIS scaffolds:
+WIS scaffolds (via CLI or the `wis_aeo_init` MCP tool):
 
 - `public/llms.txt`: concise Markdown directory for AI answer engines
 - `public/llms-full.txt`: complete page and heading outline
 - `public/robots.txt`: blocks AI training crawlers (`GPTBot`, `ClaudeBot`, `CCBot`, etc.) while allowing AI citation and search crawlers (`OAI-SearchBot`, `Claude-SearchBot`, `PerplexityBot`, `Googlebot`, `Bingbot`)
+- `public/sitemap.xml`: canonical XML sitemap built from discovered routes (when `--with-sitemap` or `wis sitemap` is used)
 
 ## 4. Keep Copy and Visual Craft Clean with `/wis-gate`
 
@@ -70,7 +71,7 @@ WIS checks both prose and markup deterministically:
 - **Copy gate**: flags 34+ AI writing tells, filler openers, and em-dash punctuation. Run `npx --no-install wis gate --fix` to scrub deterministic copy tells in plain prose inside Markdown and text files (`.md`, `.mdx`, `.txt` only; `--fix` never modifies `.tsx`, `.jsx`, `.html`, `.css`, or code blocks, YAML frontmatter, URLs, or HTML tag attributes), then polish the wording by hand.
 - **Design-tells gate**: catches stacked uppercase eyebrow kickers, mechanical `STEP 01` badges, thick left-border accent rails, mid-headline color spans, unearned blur glassmorphism, generic indigo/violet gradients, pulsing status dots, `transition: all`, missing `focus-visible` outlines, clickable `<div>` elements, and inert `href="#"` links.
 
-Do not commit until `/wis-gate` passes with zero findings.
+Do not commit until `/wis-gate` passes with zero findings. You can also wire `npx --no-install wis gate --staged` into `.git/hooks/pre-commit` to check only staged files before every commit.
 
 ## 5. Find What to Write Next with `/wis-topics`
 
@@ -79,7 +80,7 @@ When you want to plan new pages or improve existing ones:
 1. Optional: export a CSV from Google Search Console (`sample-gsc.csv`).
 2. Run `/wis-topics` in Claude Code (or `npx --no-install wis topics --gsc ./Queries.csv`).
 
-WIS ranks striking-distance queries, low-CTR pages, uncovered search terms, and missing evergreen clusters (FAQ, pricing/comparison, case studies), and tracks seen ideas in `.wis/topics-ledger.json` so you never repeat work.
+WIS ranks striking-distance queries, low-CTR pages, uncovered search terms, and missing evergreen clusters (FAQ, pricing/comparison, case studies), and tracks seen ideas in `.wis/topics-ledger.json` so you never repeat work. When a topic is shipped or rejected, mark it via `npx --no-install wis topics --complete <slug>` or `--dismiss <slug>` (or pass `markPublished` / `markDismissed` to `wis_topics`).
 
 ## 6. Verify Before Declaring Done
 

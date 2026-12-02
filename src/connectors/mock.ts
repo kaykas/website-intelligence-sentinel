@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { safeFetchText } from '../protocols/verify.js';
 import type {
   AnalyticsConnector,
   AnalyticsSummary,
@@ -227,22 +228,50 @@ export class LocalCrawlerConnector implements CrawlerConnector {
   }
 
   async scrapeUrl(url: string): Promise<CrawledPage> {
-    const response = await fetch(url, {
-      headers: { 'user-agent': 'wis-oss/0.1 (+https://example.com)' },
+    const res = await safeFetchText(url, {
+      userAgent: 'wis-oss/0.2 (+https://github.com/kaykas/website-intelligence-sentinel)',
     });
-    const html = await response.text();
-    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-    const stripped = html
-      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<[^>]+>/g, ' ')
+    const html = res.text;
+    const titleMatch = html.match(/<title[^>]{0,200}>([\s\S]{1,300}?)<\/title>/i);
+
+    const stripBlock = (input: string, tag: string): string => {
+      const lower = input.toLowerCase();
+      const open = `<${tag}`;
+      const close = `</${tag}>`;
+      let out = '';
+      let pos = 0;
+      while (pos < input.length) {
+        const start = lower.indexOf(open, pos);
+        if (start === -1) {
+          out += input.slice(pos);
+          break;
+        }
+        const openEnd = lower.indexOf('>', start + open.length);
+        if (openEnd === -1) {
+          out += input.slice(pos);
+          break;
+        }
+        const closeIdx = lower.indexOf(close, openEnd + 1);
+        if (closeIdx === -1) {
+          out += input.slice(pos);
+          break;
+        }
+        out += `${input.slice(pos, start)} `;
+        pos = closeIdx + close.length;
+      }
+      return out;
+    };
+
+    const withoutBlocks = stripBlock(stripBlock(html, 'script'), 'style');
+    const stripped = withoutBlocks
+      .replace(/<[^>]{1,500}>/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
 
     return {
-      url,
-      status: response.status,
-      title: titleMatch ? titleMatch[1].trim() : undefined,
+      url: res.finalUrl,
+      status: res.status,
+      title: titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : undefined,
       markdown: stripped,
     };
   }

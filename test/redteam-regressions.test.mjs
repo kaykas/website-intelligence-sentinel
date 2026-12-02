@@ -122,7 +122,8 @@ test('C1: git+file:// install triggers prepare script to build dist/ cleanly in 
       [path.join(consumerDir, 'node_modules', 'wis-oss', 'bin', 'wis.mjs'), '--version'],
       { cwd: consumerDir, encoding: 'utf8' }
     );
-    assert.ok(stdout.includes('wis-oss 0.1.0'));
+    const expectedPkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
+    assert.ok(stdout.includes(`wis-oss ${expectedPkg.version}`));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

@@ -42,7 +42,7 @@ jobs:
 
       - name: Dogfood WIS quality gates
         run: |
-          node bin/wis.mjs gate README.md CONTRIBUTING.md SECURITY.md docs claude-kit examples/studio-site
+          node bin/wis.mjs gate README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md docs claude-kit examples/studio-site
           node bin/wis.mjs dashboard --dir examples/studio-site --gsc examples/studio-site/sample-gsc.csv --out /tmp/wis-ci-dashboard.html
           node bin/wis.mjs gate /tmp/wis-ci-dashboard.html
 
