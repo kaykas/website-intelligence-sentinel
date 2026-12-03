@@ -223,8 +223,8 @@ test('v0.2.1: verify base URL keeps its sub-path, rejects query strings, drops f
   assert.deepEqual(urls, [
     'https://example.com/preview/',
     'https://example.com/preview/about',
-    'https://example.com/preview/robots.txt',
-    'https://example.com/preview/llms.txt',
+    'https://example.com/robots.txt',
+    'https://example.com/llms.txt',
     'https://example.com/preview/__wis-soft-404-probe-nonexistent',
   ]);
   assert.equal(report.siteUrl, 'https://example.com/preview');

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   DEFAULT_SOFT_404_PATH,
+  extractTitle,
   findErrorPageMarkers,
   stripNonVisibleHtmlBlocks,
   verifyLiveSite,
@@ -452,6 +453,181 @@ test('v0.2.4: --compare-ua diffs browser vs crawler responses and flags WAF bloc
     const cliParsed = JSON.parse(stdout);
     assert.equal(cliParsed.passed, true);
     assert.equal(cliParsed.uaDiffs.length, 3);
+  } finally {
+    server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v0.2.5: Markdown responses for AI crawlers extract frontmatter/H1 titles and match HTML entity-decoded titles', async () => {
+  assert.equal(
+    extractTitle('<title>Acme &amp; Co | Platform</title>', 'text/html; charset=utf-8'),
+    'Acme & Co | Platform'
+  );
+  assert.equal(
+    extractTitle('---\ntitle: "Acme & Co | Platform"\n---\n# Heading\n', 'text/markdown; charset=utf-8'),
+    'Acme & Co | Platform'
+  );
+  assert.equal(
+    extractTitle('# Plain Markdown Title\n\nBody text.', 'text/markdown'),
+    'Plain Markdown Title'
+  );
+
+  const { server, url } = await startServer((req, res) => {
+    const ua = String(req.headers['user-agent'] ?? '');
+    if (req.url === '/robots.txt') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      return res.end('User-agent: *\nAllow: /\n');
+    }
+    if (req.url === '/llms.txt') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      return res.end('# Markdown Site\n\n> Summary.\n');
+    }
+    if (req.url === '/') {
+      if (/GPTBot|OAI-SearchBot/i.test(ua)) {
+        res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
+        return res.end('---\ntitle: "Studio & Co | Spatial Platform"\nurl: "' + url + '/"\n---\n\n# Studio & Co\n');
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      return res.end(htmlPage('Studio &amp; Co | Spatial Platform', `${url}/`));
+    }
+    if (req.url === '/h1-only') {
+      if (/GPTBot/i.test(ua)) {
+        res.writeHead(200, { 'content-type': 'text/markdown' });
+        return res.end('# Docs Overview\n\nMarkdown body.\n');
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(htmlPage('Docs Overview', `${url}/h1-only`));
+    }
+    res.writeHead(404);
+    return res.end('Not found');
+  });
+
+  try {
+    // --compare-ua passes cleanly when AI bots receive text/markdown with frontmatter title matching HTML &amp; title
+    const report = await verifyLiveSite(url, { routes: ['/'], compareUserAgents: true });
+    assert.equal(report.passed, true);
+    assert.equal(report.state, 'CLOSED_VERIFIED');
+    const gptDiff = report.uaDiffs?.find((d) => d.crawler === 'GPTBot');
+    assert.equal(gptDiff?.diverged, false);
+    assert.equal(gptDiff?.browserTitle, 'Studio & Co | Spatial Platform');
+    assert.equal(gptDiff?.crawlerTitle, 'Studio & Co | Spatial Platform');
+
+    // H1-only Markdown fallback matches HTML title too
+    const h1Report = await verifyLiveSite(url, { routes: ['/h1-only'], compareUserAgents: ['GPTBot'] });
+    assert.equal(h1Report.passed, true);
+
+    // Direct page check with --user-agent GPTBot serving Markdown passes without HTML meta/canonical errors
+    const mdDirect = await verifyLiveSite(url, {
+      routes: ['/'],
+      userAgent: 'Mozilla/5.0 (compatible; GPTBot/1.2)',
+    });
+    assert.equal(mdDirect.passed, true);
+    assert.equal(mdDirect.checks[0].title, 'Studio & Co | Spatial Platform');
+  } finally {
+    server.close();
+  }
+});
+
+test('v0.2.5: subpath base URLs check robots.txt and llms.txt at the domain root', async () => {
+  const seenPaths = [];
+  const { server, url } = await startServer((req, res) => {
+    seenPaths.push(req.url);
+    if (req.url === '/robots.txt') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      return res.end('User-agent: *\nAllow: /\n');
+    }
+    if (req.url === '/llms.txt') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      return res.end('# Help Center\n\n> Docs.\n');
+    }
+    if (req.url === '/hc/en-us/' || req.url === '/hc/en-us') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(htmlPage('Help Center', `${url}/hc/en-us/`));
+    }
+    res.writeHead(404);
+    return res.end('Not found');
+  });
+
+  try {
+    const report = await verifyLiveSite(`${url}/hc/en-us`);
+    assert.equal(report.passed, true);
+    assert.equal(report.state, 'CLOSED_VERIFIED');
+    assert.ok(seenPaths.includes('/robots.txt'));
+    assert.ok(seenPaths.includes('/llms.txt'));
+    assert.equal(seenPaths.includes('/hc/en-us/robots.txt'), false);
+    assert.equal(seenPaths.includes('/hc/en-us/llms.txt'), false);
+    assert.equal(report.checks.find((c) => c.kind === 'robots')?.url, `${url}/robots.txt`);
+    assert.equal(report.checks.find((c) => c.kind === 'llms')?.url, `${url}/llms.txt`);
+  } finally {
+    server.close();
+  }
+});
+
+test('v0.2.5: bot challenge pages report Could not check (inconclusive) instead of plain FAIL', async () => {
+  const { server, url } = await startServer((req, res) => {
+    if (req.url === '/robots.txt') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      return res.end('User-agent: *\nAllow: /\n');
+    }
+    if (req.url === '/llms.txt') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      return res.end('# Challenged Site\n\n> Summary.\n');
+    }
+    // Simulate a Cloudflare/WAF bot challenge blocking automated clients
+    res.writeHead(403, {
+      'content-type': 'text/html; charset=utf-8',
+      'cf-mitigated': 'challenge',
+    });
+    return res.end('<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Checking your browser before accessing.</body></html>');
+  });
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wis-v025-'));
+  try {
+    const report = await verifyLiveSite(`${url}/hc/en-us`, { compareUserAgents: ['Googlebot'] });
+    assert.equal(report.passed, false);
+    assert.equal(report.state, 'BLOCKED');
+
+    const pageCheck = report.checks.find((c) => c.kind === 'page');
+    assert.equal(pageCheck?.status, 'inconclusive');
+    assert.equal(pageCheck?.blockedByBotCheck, true);
+    assert.match(pageCheck?.failureReason ?? '', /Could not check/i);
+    assert.doesNotMatch(pageCheck?.failureReason ?? '', /missing meta description/i);
+
+    const robotsCheck = report.checks.find((c) => c.kind === 'robots');
+    assert.equal(robotsCheck?.ok, true);
+    assert.equal(robotsCheck?.status, 'pass');
+
+    const soft404Check = report.checks.find((c) => c.kind === 'soft404');
+    assert.equal(soft404Check?.status, 'inconclusive');
+    assert.equal(soft404Check?.blockedByBotCheck, true);
+
+    const uaCheck = report.checks.find((c) => c.kind === 'ua-diff');
+    assert.equal(uaCheck?.ok, false);
+    assert.equal(uaCheck?.status, 'inconclusive');
+    assert.equal(uaCheck?.uaDiff?.inconclusive, true);
+    assert.match(uaCheck?.failureReason ?? '', /Could not check/i);
+
+    // CLI output labels inconclusive bot-challenge checks as [COULD NOT CHECK]
+    let cliOut = '';
+    try {
+      await execFileAsync(process.execPath, [
+        BIN,
+        'verify',
+        `${url}/hc/en-us`,
+        '--dir',
+        tmp,
+        '--compare-crawlers',
+        'Googlebot',
+        '--no-record',
+      ]);
+    } catch (err) {
+      cliOut = String(err.stdout ?? '');
+    }
+    assert.match(cliOut, /WIS Verify \[BLOCKED\]/);
+    assert.match(cliOut, /\[COULD NOT CHECK\] \(page\)/);
+    assert.match(cliOut, /\[PASS\] \(robots\)/);
+    assert.match(cliOut, /\[COULD NOT CHECK\] \(ua-diff\)/);
   } finally {
     server.close();
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -743,7 +743,7 @@ export async function main(argv: string[]): Promise<number> {
         } else {
           console.log(`WIS Verify [${report.state}]: ${report.siteUrl}`);
           for (const c of report.checks) {
-            const mark = c.ok ? 'PASS' : 'FAIL';
+            const mark = c.ok ? 'PASS' : c.status === 'inconclusive' ? 'COULD NOT CHECK' : 'FAIL';
             const detail = c.ok ? `HTTP ${c.httpStatus} (${c.elapsedMs}ms)` : c.failureReason;
             console.log(`  [${mark}] (${c.kind}) ${c.url} -> ${detail}`);
           }

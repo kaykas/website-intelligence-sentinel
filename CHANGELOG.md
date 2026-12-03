@@ -4,6 +4,15 @@ All notable changes to Website Intelligence Sentinel (`wis-oss`) are documented 
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.2.5] - 2026-12-03
+
+Refines `wis verify` and `--compare-ua` for AI-Markdown endpoints, subpath URLs, and WAF bot challenges.
+
+### Fixed
+- **Markdown title parsing and HTML entity parity (`src/protocols/verify.ts`)**: `extractTitle` now reads titles from YAML frontmatter (`title:`) or leading ATX `#` headings when a response is served as `text/markdown`, and decodes HTML entities (such as `&amp;`) when reading `<title>` tags so browser-vs-crawler diffs do not emit false missing-title or title-diff alarms on sites serving Markdown to AI bots. Direct `--user-agent` page checks against `text/markdown` responses also skip HTML-only `<meta>` and `<link>` tag requirements.
+- **Origin-root `robots.txt` and `llms.txt` lookups (`src/protocols/verify.ts`)**: When `wis verify` receives a URL with a path prefix (such as `/hc/en-us`), `/robots.txt` and `/llms.txt` are now checked at the domain root rather than under the subpath, while page routes and soft-404 probes continue to use the base path.
+- **Clearer "Could not check" state for bot challenges (`src/protocols/verify.ts`, `src/cli.ts`)**: Automated requests blocked by a WAF or CDN bot challenge (such as `cf-mitigated: challenge` or challenge interstitial pages) now report `status: 'inconclusive'` (`blockedByBotCheck: true`) and print `[COULD NOT CHECK]` instead of a plain `[FAIL]` or false `[PASS]` when the browser baseline itself is challenged. Reports with only passing and bot-challenged checks record `BLOCKED` instead of `FIXED_UNVERIFIED`, while crawler-only blocks when the browser receives HTTP 200 still fail closed.
+
 ## [0.2.4] - 2026-12-03
 
 Adds browser-vs-crawler User-Agent diffing to `wis verify` and MCP `wis_verify`, catching WAF and CDN bot rules that disagree with `robots.txt`.

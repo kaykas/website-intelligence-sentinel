@@ -20,10 +20,13 @@ export const DEFAULT_COMPARE_CRAWLERS: ReadonlyArray<{ name: string; userAgent: 
   { name: 'GPTBot', userAgent: 'Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)' },
 ];
 
+export type CheckStatus = 'pass' | 'fail' | 'inconclusive';
+
 export interface UaDiffEntry {
   url: string;
   crawler: string;
   crawlerUserAgent: string;
+  crawlerContentType?: string | null;
   browserStatus: number | null;
   crawlerStatus: number | null;
   browserTitle: string | null;
@@ -31,6 +34,7 @@ export interface UaDiffEntry {
   browserCanonical: string | null;
   crawlerCanonical: string | null;
   challengeDetected: boolean;
+  inconclusive?: boolean;
   diverged: boolean;
   reasons: string[];
 }
@@ -39,6 +43,8 @@ export interface RouteCheckResult {
   url: string;
   kind: 'page' | 'robots' | 'llms' | 'soft404' | 'ua-diff';
   ok: boolean;
+  status?: CheckStatus;
+  blockedByBotCheck?: boolean;
   httpStatus: number | null;
   elapsedMs: number;
   title?: string | null;
@@ -78,11 +84,19 @@ const BOT_CHALLENGE_MARKERS = [
   'verify you are human',
   'enable javascript and cookies to continue',
   'cf-chl-bypass',
+  '__cf_chl_',
+  'challenge-platform',
+  'pardon our interruption',
+  'human verification',
+  'ddos-guard',
   'access denied',
 ];
 
-function detectBotChallenge(html: string): boolean {
-  const lower = html.toLowerCase();
+export function detectBotChallenge(body: string, cfMitigated?: string | null): boolean {
+  if (cfMitigated && /challenge/i.test(cfMitigated)) {
+    return true;
+  }
+  const lower = body.toLowerCase();
   return BOT_CHALLENGE_MARKERS.some((marker) => lower.includes(marker));
 }
 
@@ -108,9 +122,108 @@ function resolveCompareCrawlers(
   return out;
 }
 
-function extractTitle(html: string): string | null {
-  const m = html.match(/<title[^>]{0,200}>([\s\S]{1,300}?)<\/title>/i);
-  return m ? m[1].replace(/\s+/g, ' ').trim() : null;
+export function isMarkdownContentType(contentType: string | null | undefined): boolean {
+  if (!contentType) return false;
+  return /^\s*text\/(?:x-)?markdown(?:\s*;|$)/i.test(contentType);
+}
+
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+};
+
+function decodeHtmlEntities(raw: string): string {
+  return raw.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]{2,8});/gi, (match, entity: string) => {
+    const lower = entity.toLowerCase();
+    if (lower in NAMED_HTML_ENTITIES) {
+      return NAMED_HTML_ENTITIES[lower];
+    }
+    if (lower.startsWith('#x')) {
+      const code = Number.parseInt(lower.slice(2), 16);
+      if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) {
+        return String.fromCodePoint(code);
+      }
+      return match;
+    }
+    if (lower.startsWith('#')) {
+      const code = Number.parseInt(lower.slice(1), 10);
+      if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) {
+        return String.fromCodePoint(code);
+      }
+      return match;
+    }
+    return match;
+  });
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    const inner = trimmed.slice(1, -1);
+    return trimmed.startsWith('"') ? inner.replace(/\\"/g, '"').replace(/\\\\/g, '\\') : inner;
+  }
+  return trimmed;
+}
+
+export function extractMarkdownFrontmatter(text: string): {
+  fields: Record<string, string>;
+  body: string;
+} {
+  const m = text.match(/^---[ \t]*\r?\n([\s\S]{0,8192}?)\r?\n---[ \t]*(?:\r?\n|$)/);
+  if (!m) {
+    return { fields: {}, body: text };
+  }
+  const fields: Record<string, string> = {};
+  for (const line of m[1].split(/\r?\n/)) {
+    const kv = line.match(/^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.+)$/);
+    if (!kv) continue;
+    const key = kv[1].toLowerCase();
+    const val = unquoteYamlScalar(kv[2]);
+    if (val) fields[key] = val;
+  }
+  return { fields, body: text.slice(m[0].length) };
+}
+
+function extractMarkdownTitle(text: string): string | null {
+  const { fields, body } = extractMarkdownFrontmatter(text);
+  if (fields.title) {
+    const normalized = fields.title.replace(/\s+/g, ' ').trim();
+    if (normalized) return normalized;
+  }
+  const h1 = body.match(/^[ \t]*#[ \t]+(.+?)[ \t]*#*[ \t]*$/m);
+  if (h1) {
+    const normalized = h1[1].replace(/\s+/g, ' ').trim();
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
+export function extractTitle(body: string, contentType?: string | null): string | null {
+  if (isMarkdownContentType(contentType)) {
+    const mdTitle = extractMarkdownTitle(body);
+    if (mdTitle) return mdTitle;
+  }
+  const m = body.match(/<title[^>]{0,200}>([\s\S]{1,300}?)<\/title>/i);
+  if (m) {
+    const cleaned = decodeHtmlEntities(m[1]).replace(/\s+/g, ' ').trim();
+    return cleaned || null;
+  }
+  if (!/<(?:!doctype|html)\b/i.test(body.slice(0, 512))) {
+    const { fields } = extractMarkdownFrontmatter(body);
+    if (fields.title) {
+      const normalized = fields.title.replace(/\s+/g, ' ').trim();
+      if (normalized) return normalized;
+    }
+  }
+  return null;
 }
 
 /**
@@ -648,6 +761,15 @@ function describeFetchFailure(err: unknown, timedOut: boolean, timeoutMs: number
   return new Error(String(err));
 }
 
+export interface SafeFetchResult {
+  status: number;
+  text: string;
+  elapsedMs: number;
+  finalUrl: string;
+  contentType: string | null;
+  cfMitigated: string | null;
+}
+
 export async function safeFetchText(
   url: string,
   options: {
@@ -658,7 +780,7 @@ export async function safeFetchText(
     fetchImpl?: typeof fetch;
     lookupImpl?: HostLookup;
   } = {}
-): Promise<{ status: number; text: string; elapsedMs: number; finalUrl: string }> {
+): Promise<SafeFetchResult> {
   const timeoutMs = options.timeoutMs ?? 12_000;
   const maxBodyBytes = options.maxBodyBytes ?? MAX_VERIFY_BODY_BYTES;
   const maxRedirects = options.maxRedirects ?? MAX_VERIFY_REDIRECTS;
@@ -704,6 +826,9 @@ export async function safeFetchText(
         continue;
       }
 
+      const contentType = res.headers?.get?.('content-type') ?? null;
+      const cfMitigated = res.headers?.get?.('cf-mitigated') ?? null;
+
       if (res.status >= 300 && res.status < 400) {
         await res.body?.cancel?.().catch(() => {});
         return {
@@ -711,6 +836,8 @@ export async function safeFetchText(
           text: '',
           elapsedMs: Date.now() - started,
           finalUrl: currentUrl,
+          contentType,
+          cfMitigated,
         };
       }
 
@@ -723,6 +850,8 @@ export async function safeFetchText(
         text,
         elapsedMs: Date.now() - started,
         finalUrl: currentUrl,
+        contentType,
+        cfMitigated,
       };
     }
     throw new Error(`Exceeded maximum redirect limit (${maxRedirects}).`);
@@ -754,6 +883,7 @@ export async function verifyLiveSite(
   options: VerifySiteOptions = {}
 ): Promise<VerifySiteReport> {
   const normalizedBase = normalizeVerifyBaseUrl(baseUrl);
+  const originBase = new URL(normalizedBase).origin;
   const routes = options.routes && options.routes.length > 0 ? options.routes : ['/'];
   const timeoutMs = options.timeoutMs ?? 12_000;
   const maxBodyBytes = options.maxBodyBytes ?? MAX_VERIFY_BODY_BYTES;
@@ -778,18 +908,38 @@ export async function verifyLiveSite(
     const targetUrl = `${normalizedBase}${normalizedRoute}`;
     try {
       const res = await safeFetchText(targetUrl, fetchOptions);
-      const titleMatch = res.text.match(/<title[^>]{0,200}>([\s\S]{1,300}?)<\/title>/i);
-      const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : null;
-      const hasMetaDescription = hasMetaDescriptionTag(res.text);
-      const canonicalHref = extractCanonicalHref(res.text);
+      if (detectBotChallenge(res.text, res.cfMitigated)) {
+        checks.push({
+          url: targetUrl,
+          kind: 'page',
+          ok: false,
+          status: 'inconclusive',
+          blockedByBotCheck: true,
+          httpStatus: res.status,
+          elapsedMs: res.elapsedMs,
+          errorMarkersFound: [],
+          failureReason: `Could not check: bot challenge blocked automated request (HTTP ${res.status})`,
+        });
+        continue;
+      }
+
+      const isMarkdown = isMarkdownContentType(res.contentType);
+      const title = extractTitle(res.text, res.contentType);
+      const frontmatter = isMarkdown ? extractMarkdownFrontmatter(res.text).fields : {};
+      const hasMetaDescription = isMarkdown
+        ? Boolean(frontmatter.description)
+        : hasMetaDescriptionTag(res.text);
+      const canonicalHref = isMarkdown
+        ? frontmatter.canonical ?? frontmatter.url ?? null
+        : extractCanonicalHref(res.text);
       const hasCanonical = Boolean(canonicalHref);
-      const errorMarkersFound = findErrorPageMarkers(res.text);
+      const errorMarkersFound = isMarkdown ? [] : findErrorPageMarkers(res.text);
 
       const failures: string[] = [];
       if (res.status !== 200) failures.push(`HTTP ${res.status}`);
-      if (!title) failures.push('missing <title>');
-      if (!hasMetaDescription) failures.push('missing meta description');
-      if (!hasCanonical) failures.push('missing canonical link');
+      if (!title) failures.push(isMarkdown ? 'missing title' : 'missing <title>');
+      if (!isMarkdown && !hasMetaDescription) failures.push('missing meta description');
+      if (!isMarkdown && !hasCanonical) failures.push('missing canonical link');
       if (errorMarkersFound.length > 0) {
         failures.push(`error markers: ${errorMarkersFound.join(', ')}`);
       }
@@ -810,10 +960,12 @@ export async function verifyLiveSite(
         }
       }
 
+      const ok = failures.length === 0;
       checks.push({
         url: targetUrl,
         kind: 'page',
-        ok: failures.length === 0,
+        ok,
+        status: ok ? 'pass' : 'fail',
         httpStatus: res.status,
         elapsedMs: res.elapsedMs,
         title,
@@ -830,6 +982,7 @@ export async function verifyLiveSite(
         url: targetUrl,
         kind: 'page',
         ok: false,
+        status: 'fail',
         httpStatus: null,
         elapsedMs: 0,
         errorMarkersFound: [],
@@ -838,26 +991,42 @@ export async function verifyLiveSite(
     }
   }
 
-  // 2. Check /robots.txt
-  const robotsUrl = `${normalizedBase}/robots.txt`;
+  // 2. Check /robots.txt at origin root (RFC 9309)
+  const robotsUrl = `${originBase}/robots.txt`;
   try {
     const res = await safeFetchText(robotsUrl, fetchOptions);
-    const ok = res.status === 200 && res.text.trim().length > 0;
-    checks.push({
-      url: robotsUrl,
-      kind: 'robots',
-      ok,
-      httpStatus: res.status,
-      elapsedMs: res.elapsedMs,
-      errorMarkersFound: [],
-      failureReason: ok ? undefined : `robots.txt check failed (HTTP ${res.status})`,
-    });
+    if (res.status !== 200 && detectBotChallenge(res.text, res.cfMitigated)) {
+      checks.push({
+        url: robotsUrl,
+        kind: 'robots',
+        ok: false,
+        status: 'inconclusive',
+        blockedByBotCheck: true,
+        httpStatus: res.status,
+        elapsedMs: res.elapsedMs,
+        errorMarkersFound: [],
+        failureReason: `Could not check: bot challenge blocked robots.txt request (HTTP ${res.status})`,
+      });
+    } else {
+      const ok = res.status === 200 && res.text.trim().length > 0;
+      checks.push({
+        url: robotsUrl,
+        kind: 'robots',
+        ok,
+        status: ok ? 'pass' : 'fail',
+        httpStatus: res.status,
+        elapsedMs: res.elapsedMs,
+        errorMarkersFound: [],
+        failureReason: ok ? undefined : `robots.txt check failed (HTTP ${res.status})`,
+      });
+    }
   } catch (err) {
     hadNetworkFailure = true;
     checks.push({
       url: robotsUrl,
       kind: 'robots',
       ok: false,
+      status: 'fail',
       httpStatus: null,
       elapsedMs: 0,
       errorMarkersFound: [],
@@ -865,31 +1034,47 @@ export async function verifyLiveSite(
     });
   }
 
-  // 3. Check /llms.txt
-  const llmsUrl = `${normalizedBase}/llms.txt`;
+  // 3. Check /llms.txt at origin root
+  const llmsUrl = `${originBase}/llms.txt`;
   try {
     const res = await safeFetchText(llmsUrl, fetchOptions);
-    const hasHeading = /^#\s+\S/m.test(res.text);
-    const ok = res.status === 200 && hasHeading;
-    checks.push({
-      url: llmsUrl,
-      kind: 'llms',
-      ok,
-      httpStatus: res.status,
-      elapsedMs: res.elapsedMs,
-      errorMarkersFound: [],
-      failureReason: ok
-        ? undefined
-        : res.status !== 200
-          ? `llms.txt returned HTTP ${res.status}`
-          : 'llms.txt missing Markdown H1 header',
-    });
+    if (res.status !== 200 && detectBotChallenge(res.text, res.cfMitigated)) {
+      checks.push({
+        url: llmsUrl,
+        kind: 'llms',
+        ok: false,
+        status: 'inconclusive',
+        blockedByBotCheck: true,
+        httpStatus: res.status,
+        elapsedMs: res.elapsedMs,
+        errorMarkersFound: [],
+        failureReason: `Could not check: bot challenge blocked llms.txt request (HTTP ${res.status})`,
+      });
+    } else {
+      const hasHeading = /^#\s+\S/m.test(res.text);
+      const ok = res.status === 200 && hasHeading;
+      checks.push({
+        url: llmsUrl,
+        kind: 'llms',
+        ok,
+        status: ok ? 'pass' : 'fail',
+        httpStatus: res.status,
+        elapsedMs: res.elapsedMs,
+        errorMarkersFound: [],
+        failureReason: ok
+          ? undefined
+          : res.status !== 200
+            ? `llms.txt returned HTTP ${res.status}`
+            : 'llms.txt missing Markdown H1 header',
+      });
+    }
   } catch (err) {
     hadNetworkFailure = true;
     checks.push({
       url: llmsUrl,
       kind: 'llms',
       ok: false,
+      status: 'fail',
       httpStatus: null,
       elapsedMs: 0,
       errorMarkersFound: [],
@@ -903,25 +1088,41 @@ export async function verifyLiveSite(
     try {
       const res = await safeFetchText(soft404Url, fetchOptions);
       const ok = res.status === 404 || res.status === 410;
-      checks.push({
-        url: soft404Url,
-        kind: 'soft404',
-        ok,
-        httpStatus: res.status,
-        elapsedMs: res.elapsedMs,
-        errorMarkersFound: [],
-        failureReason: ok
-          ? undefined
-          : res.status === 200
-            ? 'soft 404: nonexistent URL returned HTTP 200 instead of 404/410'
-            : `expected HTTP 404 or 410 for nonexistent URL, got HTTP ${res.status}`,
-      });
+      if (!ok && detectBotChallenge(res.text, res.cfMitigated)) {
+        checks.push({
+          url: soft404Url,
+          kind: 'soft404',
+          ok: false,
+          status: 'inconclusive',
+          blockedByBotCheck: true,
+          httpStatus: res.status,
+          elapsedMs: res.elapsedMs,
+          errorMarkersFound: [],
+          failureReason: `Could not check: bot challenge blocked soft-404 probe (HTTP ${res.status})`,
+        });
+      } else {
+        checks.push({
+          url: soft404Url,
+          kind: 'soft404',
+          ok,
+          status: ok ? 'pass' : 'fail',
+          httpStatus: res.status,
+          elapsedMs: res.elapsedMs,
+          errorMarkersFound: [],
+          failureReason: ok
+            ? undefined
+            : res.status === 200
+              ? 'soft 404: nonexistent URL returned HTTP 200 instead of 404/410'
+              : `expected HTTP 404 or 410 for nonexistent URL, got HTTP ${res.status}`,
+        });
+      }
     } catch (err) {
       hadNetworkFailure = true;
       checks.push({
         url: soft404Url,
         kind: 'soft404',
         ok: false,
+        status: 'fail',
         httpStatus: null,
         elapsedMs: 0,
         errorMarkersFound: [],
@@ -948,9 +1149,9 @@ export async function verifyLiveSite(
           userAgent: DEFAULT_BROWSER_USER_AGENT,
         });
         browserStatus = bRes.status;
-        browserTitle = extractTitle(bRes.text);
+        browserTitle = extractTitle(bRes.text, bRes.contentType);
         browserCanonical = extractCanonicalHref(bRes.text);
-        browserChallenge = detectBotChallenge(bRes.text);
+        browserChallenge = detectBotChallenge(bRes.text, bRes.cfMitigated);
       } catch (err) {
         browserErr = err instanceof Error ? err.message : String(err);
       }
@@ -962,23 +1163,36 @@ export async function verifyLiveSite(
             ...fetchOptions,
             userAgent: crawler.userAgent,
           });
-          const crawlerTitle = extractTitle(cRes.text);
-          const crawlerCanonical = extractCanonicalHref(cRes.text);
-          const crawlerChallenge = detectBotChallenge(cRes.text);
+          const crawlerIsMarkdown = isMarkdownContentType(cRes.contentType);
+          const crawlerTitle = extractTitle(cRes.text, cRes.contentType);
+          const crawlerCanonical = crawlerIsMarkdown
+            ? extractMarkdownFrontmatter(cRes.text).fields.canonical ?? null
+            : extractCanonicalHref(cRes.text);
+          const crawlerChallenge = detectBotChallenge(cRes.text, cRes.cfMitigated);
           const reasons: string[] = [];
+          let inconclusive = false;
 
           if (browserErr) {
             reasons.push(`browser baseline failed: ${browserErr}`);
+          } else if (browserChallenge) {
+            inconclusive = true;
+            reasons.push(
+              `Could not check: bot challenge blocked browser baseline (HTTP ${browserStatus})`
+            );
           } else {
             if (browserStatus !== cRes.status) {
               reasons.push(`status diff: browser=${browserStatus} vs ${crawler.name}=${cRes.status}`);
             }
-            if (!browserChallenge && crawlerChallenge) {
+            if (crawlerChallenge) {
               reasons.push(`${crawler.name} received bot challenge/block page while browser did not`);
             }
-            if (browserStatus === 200 && cRes.status === 200) {
+            if (browserStatus === 200 && cRes.status === 200 && !crawlerChallenge) {
               if (browserTitle && !crawlerTitle) {
-                reasons.push(`${crawler.name} missing <title> (browser="${browserTitle}")`);
+                reasons.push(
+                  crawlerIsMarkdown
+                    ? `${crawler.name} missing title in Markdown response (browser="${browserTitle}")`
+                    : `${crawler.name} missing <title> (browser="${browserTitle}")`
+                );
               } else if (browserTitle && crawlerTitle && browserTitle !== crawlerTitle) {
                 reasons.push(`title diff: browser="${browserTitle}" vs ${crawler.name}="${crawlerTitle}"`);
               }
@@ -992,26 +1206,31 @@ export async function verifyLiveSite(
             url: targetUrl,
             crawler: crawler.name,
             crawlerUserAgent: crawler.userAgent,
+            crawlerContentType: cRes.contentType,
             browserStatus,
             crawlerStatus: cRes.status,
             browserTitle,
             crawlerTitle,
             browserCanonical,
             crawlerCanonical,
-            challengeDetected: crawlerChallenge,
-            diverged: reasons.length > 0,
+            challengeDetected: crawlerChallenge || browserChallenge,
+            ...(inconclusive ? { inconclusive: true } : {}),
+            diverged: !inconclusive && reasons.length > 0,
             reasons,
           };
           uaDiffs.push(diff);
+          const ok = !inconclusive && !diff.diverged;
           checks.push({
             url: `${targetUrl} [ua:${crawler.name}]`,
             kind: 'ua-diff',
-            ok: !diff.diverged,
+            ok,
+            status: inconclusive ? 'inconclusive' : ok ? 'pass' : 'fail',
+            ...(inconclusive ? { blockedByBotCheck: true } : {}),
             httpStatus: cRes.status,
             elapsedMs: cRes.elapsedMs,
             uaDiff: diff,
             errorMarkersFound: [],
-            failureReason: diff.diverged ? reasons.join('; ') : undefined,
+            failureReason: !ok ? reasons.join('; ') : undefined,
           });
         } catch (err) {
           hadNetworkFailure = true;
@@ -1035,6 +1254,7 @@ export async function verifyLiveSite(
             url: `${targetUrl} [ua:${crawler.name}]`,
             kind: 'ua-diff',
             ok: false,
+            status: 'fail',
             httpStatus: null,
             elapsedMs: Date.now() - started,
             uaDiff: diff,
@@ -1047,10 +1267,12 @@ export async function verifyLiveSite(
   }
 
   const passedCount = checks.filter((c) => c.ok).length;
+  const inconclusiveCount = checks.filter((c) => c.status === 'inconclusive').length;
+  const failedCount = checks.length - passedCount - inconclusiveCount;
   const passed = passedCount === checks.length;
   const state: LaneState = passed
     ? 'CLOSED_VERIFIED'
-    : hadNetworkFailure && passedCount === 0
+    : (hadNetworkFailure && passedCount === 0) || (failedCount === 0 && inconclusiveCount > 0)
       ? 'BLOCKED'
       : 'FIXED_UNVERIFIED';
 
@@ -1059,13 +1281,17 @@ export async function verifyLiveSite(
     .map((c) => `${c.url}: ${c.failureReason}`)
     .join(' | ');
 
+  const summary = passed
+    ? `All ${checks.length} live checks passed on ${normalizedBase}.`
+    : inconclusiveCount > 0
+      ? `${passedCount}/${checks.length} checks passed on ${normalizedBase} (${inconclusiveCount} could not be checked due to bot challenge, ${failedCount} failed).`
+      : `${passedCount}/${checks.length} checks passed on ${normalizedBase}.`;
+
   const receipt = createLaneResult({
     laneId: 'verify',
     siteUrl: normalizedBase,
     state,
-    summary: passed
-      ? `All ${checks.length} live checks passed on ${normalizedBase}.`
-      : `${passedCount}/${checks.length} checks passed on ${normalizedBase}.`,
+    summary,
     score: Math.round((passedCount / Math.max(1, checks.length)) * 100),
     findingsCount: checks.length - passedCount,
     evidence: {
@@ -1074,6 +1300,7 @@ export async function verifyLiveSite(
         kind: c.kind,
         httpStatus: c.httpStatus,
         ok: c.ok,
+        status: c.status ?? (c.ok ? 'pass' : 'fail'),
         elapsedMs: c.elapsedMs,
       })),
     },
