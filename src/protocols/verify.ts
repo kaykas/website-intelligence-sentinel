@@ -10,16 +10,20 @@ import { WIS_VERSION } from '../version.js';
 
 export const MAX_VERIFY_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
 export const MAX_VERIFY_REDIRECTS = 5;
+export const MAX_CANONICAL_HOPS = 5;
+export const DEFAULT_SOFT_404_PATH = '/__wis-soft-404-probe-nonexistent';
 
 export interface RouteCheckResult {
   url: string;
-  kind: 'page' | 'robots' | 'llms';
+  kind: 'page' | 'robots' | 'llms' | 'soft404';
   ok: boolean;
   httpStatus: number | null;
   elapsedMs: number;
   title?: string | null;
   hasMetaDescription?: boolean;
   hasCanonical?: boolean;
+  canonicalUrl?: string | null;
+  canonicalChain?: string[];
   errorMarkersFound: string[];
   failureReason?: string;
 }
@@ -49,6 +53,14 @@ export interface VerifySiteOptions {
   recordReceipt?: boolean;
   rootDir?: string;
   stateDir?: string;
+  /** Optional User-Agent header value (e.g. a crawler UA) sent on every verification request. */
+  userAgent?: string;
+  /** Trace same-origin canonical targets to catch canonical loops and broken targets (default true). */
+  checkCanonicals?: boolean;
+  /** Probe a nonexistent path to confirm the server/CDN returns HTTP 404 or 410 instead of 200 (default true). */
+  checkSoft404?: boolean;
+  /** Custom nonexistent path for the soft-404 probe (default '/__wis-soft-404-probe-nonexistent'). */
+  soft404Path?: string;
   fetchImpl?: typeof fetch;
   /**
    * DNS resolver used to screen hostnames before each request. Defaults to the
@@ -257,16 +269,182 @@ function hasMetaDescriptionTag(html: string): boolean {
   return false;
 }
 
-function hasCanonicalLinkTag(html: string): boolean {
+function extractCanonicalHref(html: string): string | null {
   const re = /<link\b([^>]{1,500})>/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(html)) !== null) {
     const attrs = parseTagAttributes(m[1]);
     if (attrs.rel?.toLowerCase().split(/\s+/).includes('canonical') && Boolean(attrs.href)) {
-      return true;
+      return attrs.href.replace(/&amp;/gi, '&');
     }
   }
-  return false;
+  return null;
+}
+
+function sanitizeUserAgent(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error('Invalid user-agent header value: must be 1-256 printable ASCII/UTF-8 characters with no control characters.');
+  }
+  return trimmed;
+}
+
+function normalizeSoft404Path(raw: string | undefined): string {
+  const pathStr = (raw ?? DEFAULT_SOFT_404_PATH).trim();
+  if (
+    !pathStr.startsWith('/') ||
+    pathStr.includes('?') ||
+    pathStr.includes('#') ||
+    pathStr.includes('..') ||
+    /[\x00-\x1f\x7f\s]/.test(pathStr)
+  ) {
+    throw new Error('Invalid soft404Path: must be a clean path starting with "/" with no query string, fragment, whitespace, or "..".');
+  }
+  return pathStr;
+}
+
+function normalizeComparableUrl(u: URL): string {
+  const cleanPath = u.pathname.replace(/\/+$/, '') || '/';
+  return `${u.origin}${cleanPath}${u.search}`;
+}
+
+async function verifyCanonicalTarget(
+  pageFinalUrl: string,
+  canonicalHref: string,
+  fetchOptions: {
+    timeoutMs: number;
+    maxBodyBytes: number;
+    userAgent?: string;
+    fetchImpl?: typeof fetch;
+    lookupImpl?: HostLookup;
+  },
+  followChain: boolean
+): Promise<{ ok: boolean; canonicalUrl: string | null; chain: string[]; reason?: string }> {
+  let resolved: URL;
+  try {
+    resolved = validateVerifyTargetUrl(new URL(canonicalHref, pageFinalUrl).toString());
+  } catch (err) {
+    return {
+      ok: false,
+      canonicalUrl: null,
+      chain: [pageFinalUrl],
+      reason: `invalid canonical href "${canonicalHref}": ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const startUrl = new URL(pageFinalUrl);
+  const startNorm = normalizeComparableUrl(startUrl);
+  const firstNorm = normalizeComparableUrl(resolved);
+  const canonicalUrl = resolved.toString();
+
+  if (firstNorm === startNorm) {
+    return { ok: true, canonicalUrl, chain: [pageFinalUrl] };
+  }
+
+  // Never send unsolicited requests to third-party origins (e.g. preview deploys pointing to prod)
+  if (!followChain || resolved.origin !== startUrl.origin) {
+    return { ok: true, canonicalUrl, chain: [pageFinalUrl, canonicalUrl] };
+  }
+
+  const visited = new Set<string>([startNorm]);
+  const chain: string[] = [pageFinalUrl];
+  let current = resolved;
+
+  for (let hop = 1; hop <= MAX_CANONICAL_HOPS; hop += 1) {
+    const nextUrl = current.toString();
+    const nextNorm = normalizeComparableUrl(current);
+    if (visited.has(nextNorm)) {
+      return {
+        ok: false,
+        canonicalUrl,
+        chain: [...chain, nextUrl],
+        reason: `canonical loop detected (${[...chain, nextUrl].join(' -> ')})`,
+      };
+    }
+    visited.add(nextNorm);
+    chain.push(nextUrl);
+
+    let hopRes: { status: number; text: string; elapsedMs: number; finalUrl: string };
+    try {
+      hopRes = await safeFetchText(nextUrl, fetchOptions);
+    } catch (err) {
+      return {
+        ok: false,
+        canonicalUrl,
+        chain,
+        reason: `canonical target ${nextUrl} failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    if (hopRes.status !== 200) {
+      return {
+        ok: false,
+        canonicalUrl,
+        chain,
+        reason: `canonical target ${nextUrl} returned HTTP ${hopRes.status}`,
+      };
+    }
+
+    const landedUrl = new URL(hopRes.finalUrl);
+    const landedNorm = normalizeComparableUrl(landedUrl);
+    if (landedNorm !== nextNorm) {
+      if (visited.has(landedNorm)) {
+        return {
+          ok: false,
+          canonicalUrl,
+          chain: [...chain, hopRes.finalUrl],
+          reason: `canonical loop via redirect (${[...chain, hopRes.finalUrl].join(' -> ')})`,
+        };
+      }
+      visited.add(landedNorm);
+      chain.push(hopRes.finalUrl);
+    }
+
+    const hopCanonicalHref = extractCanonicalHref(hopRes.text);
+    if (!hopCanonicalHref) {
+      return { ok: true, canonicalUrl, chain };
+    }
+
+    let hopNext: URL;
+    try {
+      hopNext = validateVerifyTargetUrl(new URL(hopCanonicalHref, hopRes.finalUrl).toString());
+    } catch (err) {
+      return {
+        ok: false,
+        canonicalUrl,
+        chain,
+        reason: `canonical target ${nextUrl} has invalid canonical href "${hopCanonicalHref}": ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    const hopNextNorm = normalizeComparableUrl(hopNext);
+    if (hopNextNorm === landedNorm || hopNextNorm === nextNorm) {
+      return { ok: true, canonicalUrl, chain };
+    }
+
+    if (visited.has(hopNextNorm)) {
+      return {
+        ok: false,
+        canonicalUrl,
+        chain: [...chain, hopNext.toString()],
+        reason: `canonical loop detected (${[...chain, hopNext.toString()].join(' -> ')})`,
+      };
+    }
+
+    if (hopNext.origin !== startUrl.origin) {
+      return { ok: true, canonicalUrl, chain: [...chain, hopNext.toString()] };
+    }
+
+    current = hopNext;
+  }
+
+  return {
+    ok: false,
+    canonicalUrl,
+    chain,
+    reason: `canonical chain exceeded ${MAX_CANONICAL_HOPS} hops (${chain.join(' -> ')})`,
+  };
 }
 
 export async function readResponseTextCapped(res: Response, maxBytes: number): Promise<string> {
@@ -439,9 +617,14 @@ export async function verifyLiveSite(
   const routes = options.routes && options.routes.length > 0 ? options.routes : ['/'];
   const timeoutMs = options.timeoutMs ?? 12_000;
   const maxBodyBytes = options.maxBodyBytes ?? MAX_VERIFY_BODY_BYTES;
+  const userAgent = sanitizeUserAgent(options.userAgent);
+  const checkCanonicals = options.checkCanonicals !== false;
+  const checkSoft404 = options.checkSoft404 !== false;
+  const soft404Path = checkSoft404 ? normalizeSoft404Path(options.soft404Path) : undefined;
   const fetchOptions = {
     timeoutMs,
     maxBodyBytes,
+    userAgent,
     fetchImpl: options.fetchImpl,
     lookupImpl: options.lookupImpl,
   };
@@ -458,7 +641,8 @@ export async function verifyLiveSite(
       const titleMatch = res.text.match(/<title[^>]{0,200}>([\s\S]{1,300}?)<\/title>/i);
       const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : null;
       const hasMetaDescription = hasMetaDescriptionTag(res.text);
-      const hasCanonical = hasCanonicalLinkTag(res.text);
+      const canonicalHref = extractCanonicalHref(res.text);
+      const hasCanonical = Boolean(canonicalHref);
 
       const lower = res.text.toLowerCase();
       const errorMarkersFound = ERROR_PAGE_MARKERS.filter((marker) => lower.includes(marker));
@@ -472,6 +656,22 @@ export async function verifyLiveSite(
         failures.push(`error markers: ${errorMarkersFound.join(', ')}`);
       }
 
+      let canonicalUrl: string | null = null;
+      let canonicalChain: string[] | undefined;
+      if (canonicalHref && res.status === 200) {
+        const canonicalCheck = await verifyCanonicalTarget(
+          res.finalUrl,
+          canonicalHref,
+          fetchOptions,
+          checkCanonicals
+        );
+        canonicalUrl = canonicalCheck.canonicalUrl;
+        canonicalChain = canonicalCheck.chain;
+        if (!canonicalCheck.ok && canonicalCheck.reason) {
+          failures.push(canonicalCheck.reason);
+        }
+      }
+
       checks.push({
         url: targetUrl,
         kind: 'page',
@@ -481,6 +681,8 @@ export async function verifyLiveSite(
         title,
         hasMetaDescription,
         hasCanonical,
+        canonicalUrl,
+        canonicalChain,
         errorMarkersFound,
         failureReason: failures.length > 0 ? failures.join('; ') : undefined,
       });
@@ -555,6 +757,39 @@ export async function verifyLiveSite(
       errorMarkersFound: [],
       failureReason: err instanceof Error ? err.message : String(err),
     });
+  }
+
+  // 4. Probe a nonexistent path to catch soft-404s answering HTTP 200
+  if (checkSoft404 && soft404Path) {
+    const soft404Url = `${normalizedBase}${soft404Path}`;
+    try {
+      const res = await safeFetchText(soft404Url, fetchOptions);
+      const ok = res.status === 404 || res.status === 410;
+      checks.push({
+        url: soft404Url,
+        kind: 'soft404',
+        ok,
+        httpStatus: res.status,
+        elapsedMs: res.elapsedMs,
+        errorMarkersFound: [],
+        failureReason: ok
+          ? undefined
+          : res.status === 200
+            ? 'soft 404: nonexistent URL returned HTTP 200 instead of 404/410'
+            : `expected HTTP 404 or 410 for nonexistent URL, got HTTP ${res.status}`,
+      });
+    } catch (err) {
+      hadNetworkFailure = true;
+      checks.push({
+        url: soft404Url,
+        kind: 'soft404',
+        ok: false,
+        httpStatus: null,
+        elapsedMs: 0,
+        errorMarkersFound: [],
+        failureReason: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   const passedCount = checks.filter((c) => c.ok).length;

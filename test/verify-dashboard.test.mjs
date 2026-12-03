@@ -36,12 +36,17 @@ test('verifyLiveSite emits CLOSED_VERIFIED on healthy server and FIXED_UNVERIFIE
       res.end('# Northstar Studio\n\n> Clean studio site.\n');
       return;
     }
-    res.writeHead(200, { 'content-type': 'text/html' });
-    res.end(`<!DOCTYPE html><html><head>
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!DOCTYPE html><html><head>
       <title>Northstar Studio</title>
       <meta name="description" content="Independent web studio building fast websites.">
       <link rel="canonical" href="${goodUrl}/">
     </head><body><h1>Northstar Studio</h1></body></html>`);
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('Not found');
   });
 
   const { server: badServer, url: badUrl } = await startTestServer((req, res) => {

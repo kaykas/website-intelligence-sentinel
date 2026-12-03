@@ -47,12 +47,17 @@ test('CLI end-to-end workflow against examples/studio-site and local HTTP verify
       res.end('# Northstar Studio\n\n> Studio site.\n');
       return;
     }
-    res.writeHead(200, { 'content-type': 'text/html' });
-    res.end(`<!DOCTYPE html><html><head>
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!DOCTYPE html><html><head>
       <title>Northstar Studio</title>
       <meta name="description" content="Studio website verified over local HTTP.">
       <link rel="canonical" href="https://example.com/">
     </head><body><h1>Northstar Studio</h1></body></html>`);
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('Not found');
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

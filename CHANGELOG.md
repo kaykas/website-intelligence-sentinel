@@ -4,6 +4,15 @@ All notable changes to Website Intelligence Sentinel (`wis-oss`) are documented 
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.2.2] - 2026-12-03
+
+Edge-plumbing verification checks for post-deploy CDN and crawler issues, covered by `test/v022-edge-plumbing.test.mjs`.
+
+### Added
+- **Canonical chain and loop detection (`wis verify` / `wis_verify`)**: `verifyLiveSite` extracts `<link rel="canonical">`, validates the resolved URL against the SSRF screen, and follows same-origin canonical hops (up to 5 hops) to catch canonical loops (`A -> B -> A`), redirect-induced canonical loops, broken canonical targets (non-200 HTTP status), and excessive chains. Cross-origin canonicals (such as preview deployments pointing to production) are validated without sending unsolicited third-party requests. Pass `--no-canonical-check` or `checkCanonicals: false` to opt out.
+- **Synthetic soft-404 probe (`wis verify` / `wis_verify`)**: Probes a nonexistent URL (`/__wis-soft-404-probe-nonexistent` by default, customizable via `--soft-404-path` or `soft404Path`) to confirm the edge/CDN returns HTTP 404 or 410 instead of answering HTTP 200 on missing pages. Pass `--no-soft-404` or `checkSoft404: false` to opt out.
+- **Custom `--user-agent` override (`wis verify` / `wis_verify`)**: Accepts `--user-agent <ua>` (or `userAgent` in the MCP tool and programmatic API) to test how a CDN or WAF responds to a specific crawler user-agent, rejecting control characters to prevent header injection.
+
 ## [0.2.1] - 2026-12-01
 
 Independent review pass over v0.2.0. Each code change below is covered by a regression test in `test/v021-hardening.test.mjs`.

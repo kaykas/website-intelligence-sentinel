@@ -225,6 +225,7 @@ test('v0.2.1: verify base URL keeps its sub-path, rejects query strings, drops f
     'https://example.com/preview/about',
     'https://example.com/preview/robots.txt',
     'https://example.com/preview/llms.txt',
+    'https://example.com/preview/__wis-soft-404-probe-nonexistent',
   ]);
   assert.equal(report.siteUrl, 'https://example.com/preview');
 
@@ -1085,8 +1086,12 @@ test('v0.2.1: CLI rejects unknown options and missing values with exit code 2 an
   const server = http.createServer((req, res) => {
     if (req.url === '/robots.txt') return res.end('User-agent: *\nAllow: /\n');
     if (req.url === '/llms.txt') return res.end('# Studio\n\n> Summary.\n');
-    res.writeHead(200, { 'content-type': 'text/html' });
-    return res.end(page({ title: 'CLI Verify Studio Home', canonical: 'https://example.com/' }));
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(page({ title: 'CLI Verify Studio Home', canonical: 'https://example.com/' }));
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    return res.end('Not found');
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {

@@ -1,6 +1,6 @@
 {
   "name": "wis-oss",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Website Intelligence Sentinel (WIS): open-source protocols, CLI, and MCP server for SEO, AEO/GEO, topic discovery, anti-AI quality gates, and post-deploy verification.",
   "type": "module",
   "license": "MIT",

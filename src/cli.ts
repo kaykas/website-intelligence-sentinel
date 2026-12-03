@@ -40,6 +40,8 @@ const VALUE_FLAGS = new Set([
   'out',
   'complete',
   'dismiss',
+  'user-agent',
+  'soft-404-path',
 ]);
 
 const BOOLEAN_FLAGS = new Set([
@@ -56,6 +58,8 @@ const BOOLEAN_FLAGS = new Set([
   'design-only',
   'dry-run',
   'with-sitemap',
+  'no-soft-404',
+  'no-canonical-check',
 ]);
 
 function parseCliArgs(argv: string[]): ParsedArgs {
@@ -151,7 +155,7 @@ Command options:
   gate       [paths...] --fix --staged --copy-only --design-only
   aeo-init   --public <dir> --with-sitemap --force --dry-run
   sitemap    --public <dir> --force --dry-run
-  verify     [url] --url <url> --routes </a,/b> --no-record
+  verify     [url] --url <url> --routes </a,/b> --user-agent <ua> --soft-404-path </path> --no-soft-404 --no-canonical-check --no-record
   dashboard  --gsc <csv> --out <file.html>
 
 Exit codes: 0 success, 1 failed gate, failed verification, or runtime error, 2 usage error.
@@ -718,6 +722,10 @@ export async function main(argv: string[]): Promise<number> {
           recordReceipt: flags['no-record'] !== true,
           rootDir,
           stateDir: config.stateDir,
+          userAgent: getStringFlag(flags, 'user-agent'),
+          checkCanonicals: flags['no-canonical-check'] !== true,
+          checkSoft404: flags['no-soft-404'] !== true,
+          soft404Path: getStringFlag(flags, 'soft-404-path'),
         });
 
         if (asJson) {

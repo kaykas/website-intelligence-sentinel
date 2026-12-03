@@ -201,7 +201,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'wis_verify',
     description:
-      'Verify a live or preview URL (HTTP 200, title, meta description, canonical, robots.txt, llms.txt, zero error markers) and emit a LaneResultV1 receipt.',
+      'Verify a live or preview URL (HTTP 200, title, meta description, canonical chains/loops, robots.txt, llms.txt, soft-404 probe, optional custom User-Agent, zero error markers) and emit a LaneResultV1 receipt.',
     inputSchema: {
       type: 'object',
       required: ['url'],
@@ -211,6 +211,22 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: 'array',
           items: { type: 'string' },
           description: 'List of routes to smoke-test (defaults to config.routes).',
+        },
+        userAgent: {
+          type: 'string',
+          description: 'Optional User-Agent header sent on verification requests (e.g. a crawler UA).',
+        },
+        checkCanonicals: {
+          type: 'boolean',
+          description: 'Follow same-origin canonical targets to detect loops and broken targets (default true).',
+        },
+        checkSoft404: {
+          type: 'boolean',
+          description: 'Probe a nonexistent path to confirm HTTP 404/410 instead of 200 (default true).',
+        },
+        soft404Path: {
+          type: 'string',
+          description: 'Optional custom nonexistent path for the soft-404 probe.',
         },
         dir: { type: 'string', description: 'Site root directory for recording the receipt.' },
         record: {
@@ -423,13 +439,30 @@ async function runMcpTool(
       const routes = Array.isArray(args.routes)
         ? args.routes.map((r) => String(r))
         : config.routes;
-      const report = await verifyLiveSite(url, {
-        routes,
-        recordReceipt: args.record === true,
-        rootDir,
-        stateDir: config.stateDir,
-        fetchImpl: options.fetchImpl,
-      });
+      const userAgent = typeof args.userAgent === 'string' && args.userAgent.trim() ? args.userAgent.trim() : undefined;
+      const soft404Path =
+        typeof args.soft404Path === 'string' && args.soft404Path.trim()
+          ? args.soft404Path.trim()
+          : undefined;
+      let report;
+      try {
+        report = await verifyLiveSite(url, {
+          routes,
+          recordReceipt: args.record === true,
+          rootDir,
+          stateDir: config.stateDir,
+          userAgent,
+          checkCanonicals: args.checkCanonicals !== false,
+          checkSoft404: args.checkSoft404 !== false,
+          soft404Path,
+          fetchImpl: options.fetchImpl,
+        });
+      } catch (err) {
+        return {
+          content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+          isError: true,
+        };
+      }
       return {
         content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
         isError: !report.passed,
