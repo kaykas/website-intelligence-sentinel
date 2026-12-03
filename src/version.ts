@@ -1,1 +1,1 @@
-export const WIS_VERSION = '0.2.2';
+export const WIS_VERSION = '0.2.3';

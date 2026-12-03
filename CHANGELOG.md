@@ -4,6 +4,13 @@ All notable changes to Website Intelligence Sentinel (`wis-oss`) are documented 
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.2.3] - 2026-12-03
+
+Fixes a Next.js App Router false positive discovered by dogfooding `wis verify` across live Next.js sites.
+
+### Fixed
+- **False-positive error markers inside `<script>` payloads (`src/protocols/verify.ts`)**: `wis verify` previously matched visible error phrases such as `this page could not be found` against raw HTML, tripping on Next.js App Router's serialized default `notFound` RSC payload inside `self.__next_f.push(...)` scripts on healthy HTTP 200 pages. Visible error markers are now scanned after stripping `<script>`, `<style>`, and `<template>` blocks in linear time (`stripNonVisibleHtmlBlocks`), while structural error boundary markers (`__next_error__`) and visible rendered error pages continue to fail closed.
+
 ## [0.2.2] - 2026-12-03
 
 Edge-plumbing verification checks for post-deploy CDN and crawler issues, covered by `test/v022-edge-plumbing.test.mjs`.

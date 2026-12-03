@@ -8,6 +8,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   DEFAULT_SOFT_404_PATH,
+  findErrorPageMarkers,
+  stripNonVisibleHtmlBlocks,
   verifyLiveSite,
 } from '../dist/protocols/verify.js';
 import { handleJsonRpcPayload } from '../dist/mcp-server.js';
@@ -331,4 +333,46 @@ test('v0.2.2: custom --user-agent and MCP wis_verify options are forwarded and v
     server.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('v0.2.3: Next.js App Router RSC notFound payloads inside <script> do not trigger false error markers, while visible errors and __next_error__ still fail closed', async () => {
+  const nextAppRouterHtml = `<!DOCTYPE html><html lang="en"><head>
+    <title>Healthy Next.js App Router Page</title>
+    <meta name="description" content="Real production page.">
+    <link rel="canonical" href="https://nextjs-demo.example.com/">
+  </head><body>
+    <h1>Welcome</h1>
+    <script>self.__next_f.push([1,"\\"notFound\\":[[\\"$\\",\\"title\\",null,{\\"children\\":\\"404: This page could not be found.\\"}],[\\"$\\",\\"h2\\",null,{\\"children\\":\\"This page could not be found.\\"}]]"])</script>
+    <style>/* 500 internal server error comment inside style */</style>
+    <template><div>404 Not Found</div></template>
+  </body></html>`;
+
+  assert.deepEqual(findErrorPageMarkers(nextAppRouterHtml), []);
+
+  const visible404Html = '<!DOCTYPE html><html><head><title>404</title></head><body><h2>This page could not be found.</h2></body></html>';
+  assert.deepEqual(findErrorPageMarkers(visible404Html), ['this page could not be found']);
+
+  const nextErrorBoundaryHtml = '<!DOCTYPE html><html id="__next_error__"><head><title>Error</title></head><body></body></html>';
+  assert.deepEqual(findErrorPageMarkers(nextErrorBoundaryHtml), ['__next_error__']);
+
+  // Linear-time guard on 200KB adversarial unclosed <script> input
+  const adversarial = '<scriptx>' + 'a'.repeat(200_000) + '<script>unclosed';
+  const started = Date.now();
+  const stripped = stripNonVisibleHtmlBlocks(adversarial);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 100, `stripNonVisibleHtmlBlocks took ${elapsed}ms`);
+  assert.equal(stripped.includes('unclosed'), false);
+
+  const report = await verifyLiveSite('https://nextjs-demo.example.com', {
+    routes: ['/'],
+    fetchImpl: async (target) => {
+      const u = String(target);
+      if (u.endsWith('/robots.txt')) return new Response('User-agent: *\nAllow: /\n', { status: 200 });
+      if (u.endsWith('/llms.txt')) return new Response('# Next Demo\n\n> Summary.\n', { status: 200 });
+      if (u.endsWith(DEFAULT_SOFT_404_PATH)) return new Response('Not found', { status: 404 });
+      return new Response(nextAppRouterHtml, { status: 200 });
+    },
+  });
+  assert.equal(report.passed, true);
+  assert.equal(report.state, 'CLOSED_VERIFIED');
 });

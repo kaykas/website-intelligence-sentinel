@@ -37,14 +37,82 @@ export interface VerifySiteReport {
   receipt: LaneResultV1;
 }
 
-const ERROR_PAGE_MARKERS = [
+const VISIBLE_ERROR_PAGE_MARKERS = [
   'application error: a client-side exception',
   '500 internal server error',
   '404 not found',
   'this page could not be found',
-  '__next_error__',
   'unhandled runtime error',
 ];
+
+const STRUCTURAL_ERROR_PAGE_MARKERS = ['__next_error__'];
+
+/**
+ * Removes <script>, <style>, and <template> blocks in guaranteed linear time so
+ * serialized framework payloads (such as Next.js App Router default notFound
+ * RSC strings inside self.__next_f.push scripts) do not cause false positives
+ * on healthy HTTP 200 pages.
+ */
+export function stripNonVisibleHtmlBlocks(html: string): string {
+  const lower = html.toLowerCase();
+  const tags = ['script', 'style', 'template'];
+  let out = '';
+  let pos = 0;
+
+  while (pos < html.length) {
+    let nextStart = -1;
+    let matchedTag = '';
+    for (const tag of tags) {
+      let searchFrom = pos;
+      while (searchFrom < lower.length) {
+        const idx = lower.indexOf(`<${tag}`, searchFrom);
+        if (idx === -1) break;
+        const after = lower[idx + tag.length + 1];
+        if (!after || after === '>' || after === '/' || /\s/.test(after)) {
+          if (nextStart === -1 || idx < nextStart) {
+            nextStart = idx;
+            matchedTag = tag;
+          }
+          break;
+        }
+        searchFrom = idx + tag.length + 1;
+      }
+    }
+
+    if (nextStart === -1) {
+      out += html.slice(pos);
+      break;
+    }
+
+    out += html.slice(pos, nextStart);
+    const openEnd = lower.indexOf('>', nextStart + matchedTag.length + 1);
+    if (openEnd === -1) {
+      break;
+    }
+    const closeToken = `</${matchedTag}`;
+    const closeStart = lower.indexOf(closeToken, openEnd + 1);
+    if (closeStart === -1) {
+      break;
+    }
+    const closeEnd = lower.indexOf('>', closeStart + closeToken.length);
+    pos = closeEnd === -1 ? html.length : closeEnd + 1;
+  }
+
+  return out;
+}
+
+export function findErrorPageMarkers(html: string): string[] {
+  const rawLower = html.toLowerCase();
+  const visibleLower = stripNonVisibleHtmlBlocks(html).toLowerCase();
+  const found: string[] = [];
+  for (const marker of VISIBLE_ERROR_PAGE_MARKERS) {
+    if (visibleLower.includes(marker)) found.push(marker);
+  }
+  for (const marker of STRUCTURAL_ERROR_PAGE_MARKERS) {
+    if (rawLower.includes(marker)) found.push(marker);
+  }
+  return found;
+}
 
 export interface VerifySiteOptions {
   routes?: string[];
@@ -643,9 +711,7 @@ export async function verifyLiveSite(
       const hasMetaDescription = hasMetaDescriptionTag(res.text);
       const canonicalHref = extractCanonicalHref(res.text);
       const hasCanonical = Boolean(canonicalHref);
-
-      const lower = res.text.toLowerCase();
-      const errorMarkersFound = ERROR_PAGE_MARKERS.filter((marker) => lower.includes(marker));
+      const errorMarkersFound = findErrorPageMarkers(res.text);
 
       const failures: string[] = [];
       if (res.status !== 200) failures.push(`HTTP ${res.status}`);
