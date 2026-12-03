@@ -376,3 +376,84 @@ test('v0.2.3: Next.js App Router RSC notFound payloads inside <script> do not tr
   assert.equal(report.passed, true);
   assert.equal(report.state, 'CLOSED_VERIFIED');
 });
+
+test('v0.2.4: --compare-ua diffs browser vs crawler responses and flags WAF blocks, challenge pages, and title divergence', async () => {
+  const { server, url } = await startServer((req, res) => {
+    const ua = String(req.headers['user-agent'] ?? '');
+    if (req.url === '/robots.txt') {
+      res.writeHead(200);
+      return res.end('User-agent: *\nAllow: /\n');
+    }
+    if (req.url === '/llms.txt') {
+      res.writeHead(200);
+      return res.end('# UA Diff Demo\n\n> Summary.\n');
+    }
+    if (req.url === '/clean') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(htmlPage('Clean Parity', `${url}/clean`));
+    }
+    if (req.url === '/waf-block') {
+      if (/GPTBot/i.test(ua)) {
+        res.writeHead(403, { 'content-type': 'text/html' });
+        return res.end('<html><head><title>Attention Required! | Cloudflare</title></head><body>Access denied</body></html>');
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(htmlPage('Normal Page', `${url}/waf-block`));
+    }
+    if (req.url === '/challenge') {
+      if (/Googlebot/i.test(ua)) {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        return res.end('<html><head><title>Just a moment...</title></head><body>Verify you are human</body></html>');
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(htmlPage('Normal Page', `${url}/challenge`));
+    }
+    res.writeHead(404);
+    return res.end('Not found');
+  });
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wis-v024-'));
+  try {
+    // Clean parity across browser, Googlebot, OAI-SearchBot, GPTBot -> PASS
+    const clean = await verifyLiveSite(url, { routes: ['/clean'], compareUserAgents: true });
+    assert.equal(clean.passed, true);
+    assert.equal(clean.state, 'CLOSED_VERIFIED');
+    assert.equal(clean.uaDiffs?.length, 3);
+    assert.ok(clean.uaDiffs?.every((d) => !d.diverged));
+
+    // WAF 403 block on GPTBot while browser gets 200 -> FAIL with clear status + challenge diff
+    const waf = await verifyLiveSite(url, { routes: ['/waf-block'], compareUserAgents: true });
+    assert.equal(waf.passed, false);
+    const gptDiff = waf.uaDiffs?.find((d) => d.crawler === 'GPTBot');
+    assert.ok(gptDiff?.diverged);
+    assert.equal(gptDiff?.browserStatus, 200);
+    assert.equal(gptDiff?.crawlerStatus, 403);
+    assert.equal(gptDiff?.challengeDetected, true);
+
+    // Soft 200 bot-challenge page served to Googlebot -> FAIL
+    const chal = await verifyLiveSite(url, { routes: ['/challenge'], compareUserAgents: ['Googlebot'] });
+    assert.equal(chal.passed, false);
+    assert.equal(chal.uaDiffs?.[0].challengeDetected, true);
+    assert.match(chal.uaDiffs?.[0].reasons.join(' ') ?? '', /bot challenge/i);
+
+    // CLI --compare-ua works end-to-end
+    const { stdout } = await execFileAsync(process.execPath, [
+      BIN,
+      'verify',
+      url,
+      '--dir',
+      tmp,
+      '--routes',
+      '/clean',
+      '--compare-ua',
+      '--no-record',
+      '--json',
+    ]);
+    const cliParsed = JSON.parse(stdout);
+    assert.equal(cliParsed.passed, true);
+    assert.equal(cliParsed.uaDiffs.length, 3);
+  } finally {
+    server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

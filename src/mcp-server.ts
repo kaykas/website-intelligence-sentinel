@@ -228,6 +228,14 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: 'string',
           description: 'Optional custom nonexistent path for the soft-404 probe.',
         },
+        compareUserAgents: {
+          oneOf: [
+            { type: 'boolean' },
+            { type: 'array', items: { type: 'string' } },
+          ],
+          description:
+            'Compare each route as a browser vs. crawler user-agents (true for Googlebot/OAI-SearchBot/GPTBot, or a custom array).',
+        },
         dir: { type: 'string', description: 'Site root directory for recording the receipt.' },
         record: {
           type: 'boolean',
@@ -444,6 +452,12 @@ async function runMcpTool(
         typeof args.soft404Path === 'string' && args.soft404Path.trim()
           ? args.soft404Path.trim()
           : undefined;
+      const compareUserAgents =
+        args.compareUserAgents === true
+          ? true
+          : Array.isArray(args.compareUserAgents)
+            ? args.compareUserAgents.map((v) => String(v))
+            : undefined;
       let report;
       try {
         report = await verifyLiveSite(url, {
@@ -455,6 +469,7 @@ async function runMcpTool(
           checkCanonicals: args.checkCanonicals !== false,
           checkSoft404: args.checkSoft404 !== false,
           soft404Path,
+          compareUserAgents,
           fetchImpl: options.fetchImpl,
         });
       } catch (err) {

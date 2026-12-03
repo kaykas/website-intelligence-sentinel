@@ -4,6 +4,13 @@ All notable changes to Website Intelligence Sentinel (`wis-oss`) are documented 
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.2.4] - 2026-12-03
+
+Adds browser-vs-crawler User-Agent diffing to `wis verify` and MCP `wis_verify`, catching WAF and CDN bot rules that disagree with `robots.txt`.
+
+### Added
+- **Browser-vs-crawler User-Agent diff (`--compare-ua` / `--compare-crawlers` / `compareUserAgents`)**: Fetches each route as a standard browser and compares the response against `Googlebot`, `OAI-SearchBot`, and `GPTBot` (or a custom crawler list). Flags status-code divergence (such as browser 200 vs. crawler 403/429), bot challenge or block pages served only to crawlers, and title or canonical divergence between browser and crawler responses.
+
 ## [0.2.3] - 2026-12-03
 
 Fixes a Next.js App Router false positive discovered by dogfooding `wis verify` across live Next.js sites.

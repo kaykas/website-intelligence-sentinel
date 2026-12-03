@@ -12,10 +12,32 @@ export const MAX_VERIFY_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
 export const MAX_VERIFY_REDIRECTS = 5;
 export const MAX_CANONICAL_HOPS = 5;
 export const DEFAULT_SOFT_404_PATH = '/__wis-soft-404-probe-nonexistent';
+export const DEFAULT_BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+export const DEFAULT_COMPARE_CRAWLERS: ReadonlyArray<{ name: string; userAgent: string }> = [
+  { name: 'Googlebot', userAgent: 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' },
+  { name: 'OAI-SearchBot', userAgent: 'OAI-SearchBot/1.0 (+https://openai.com/searchbot)' },
+  { name: 'GPTBot', userAgent: 'Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)' },
+];
+
+export interface UaDiffEntry {
+  url: string;
+  crawler: string;
+  crawlerUserAgent: string;
+  browserStatus: number | null;
+  crawlerStatus: number | null;
+  browserTitle: string | null;
+  crawlerTitle: string | null;
+  browserCanonical: string | null;
+  crawlerCanonical: string | null;
+  challengeDetected: boolean;
+  diverged: boolean;
+  reasons: string[];
+}
 
 export interface RouteCheckResult {
   url: string;
-  kind: 'page' | 'robots' | 'llms' | 'soft404';
+  kind: 'page' | 'robots' | 'llms' | 'soft404' | 'ua-diff';
   ok: boolean;
   httpStatus: number | null;
   elapsedMs: number;
@@ -24,6 +46,7 @@ export interface RouteCheckResult {
   hasCanonical?: boolean;
   canonicalUrl?: string | null;
   canonicalChain?: string[];
+  uaDiff?: UaDiffEntry;
   errorMarkersFound: string[];
   failureReason?: string;
 }
@@ -34,6 +57,7 @@ export interface VerifySiteReport {
   passed: boolean;
   state: LaneState;
   checks: RouteCheckResult[];
+  uaDiffs?: UaDiffEntry[];
   receipt: LaneResultV1;
 }
 
@@ -46,6 +70,48 @@ const VISIBLE_ERROR_PAGE_MARKERS = [
 ];
 
 const STRUCTURAL_ERROR_PAGE_MARKERS = ['__next_error__'];
+
+const BOT_CHALLENGE_MARKERS = [
+  'just a moment...',
+  'attention required! | cloudflare',
+  'checking your browser before accessing',
+  'verify you are human',
+  'enable javascript and cookies to continue',
+  'cf-chl-bypass',
+  'access denied',
+];
+
+function detectBotChallenge(html: string): boolean {
+  const lower = html.toLowerCase();
+  return BOT_CHALLENGE_MARKERS.some((marker) => lower.includes(marker));
+}
+
+function resolveCompareCrawlers(
+  spec: boolean | string[] | undefined
+): Array<{ name: string; userAgent: string }> {
+  if (!spec) return [];
+  if (spec === true) return [...DEFAULT_COMPARE_CRAWLERS];
+  const byName = new Map(DEFAULT_COMPARE_CRAWLERS.map((c) => [c.name.toLowerCase(), c]));
+  const out: Array<{ name: string; userAgent: string }> = [];
+  for (const raw of spec) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const preset = byName.get(trimmed.toLowerCase());
+    if (preset) {
+      out.push(preset);
+    } else {
+      const cleanUa = sanitizeUserAgent(trimmed)!;
+      const shortName = cleanUa.split(/[\s/]/)[0] || cleanUa.slice(0, 24);
+      out.push({ name: shortName, userAgent: cleanUa });
+    }
+  }
+  return out;
+}
+
+function extractTitle(html: string): string | null {
+  const m = html.match(/<title[^>]{0,200}>([\s\S]{1,300}?)<\/title>/i);
+  return m ? m[1].replace(/\s+/g, ' ').trim() : null;
+}
 
 /**
  * Removes <script>, <style>, and <template> blocks in guaranteed linear time so
@@ -129,6 +195,12 @@ export interface VerifySiteOptions {
   checkSoft404?: boolean;
   /** Custom nonexistent path for the soft-404 probe (default '/__wis-soft-404-probe-nonexistent'). */
   soft404Path?: string;
+  /**
+   * Compare each route as a standard browser vs. crawler user-agents (catches WAF/CDN bot rules
+   * that disagree with robots.txt). Pass `true` for the default set (Googlebot, OAI-SearchBot,
+   * GPTBot) or an array of crawler names/User-Agent strings.
+   */
+  compareUserAgents?: boolean | string[];
   fetchImpl?: typeof fetch;
   /**
    * DNS resolver used to screen hostnames before each request. Defaults to the
@@ -858,6 +930,122 @@ export async function verifyLiveSite(
     }
   }
 
+  // 5. Optional browser-vs-crawler User-Agent diff (catches WAF/CDN bot rules disagreeing with robots.txt)
+  const compareCrawlers = resolveCompareCrawlers(options.compareUserAgents);
+  const uaDiffs: UaDiffEntry[] = [];
+  if (compareCrawlers.length > 0) {
+    for (const route of routes) {
+      const normalizedRoute = route.startsWith('/') ? route : `/${route}`;
+      const targetUrl = `${normalizedBase}${normalizedRoute}`;
+      let browserStatus: number | null = null;
+      let browserTitle: string | null = null;
+      let browserCanonical: string | null = null;
+      let browserChallenge = false;
+      let browserErr: string | null = null;
+      try {
+        const bRes = await safeFetchText(targetUrl, {
+          ...fetchOptions,
+          userAgent: DEFAULT_BROWSER_USER_AGENT,
+        });
+        browserStatus = bRes.status;
+        browserTitle = extractTitle(bRes.text);
+        browserCanonical = extractCanonicalHref(bRes.text);
+        browserChallenge = detectBotChallenge(bRes.text);
+      } catch (err) {
+        browserErr = err instanceof Error ? err.message : String(err);
+      }
+
+      for (const crawler of compareCrawlers) {
+        const started = Date.now();
+        try {
+          const cRes = await safeFetchText(targetUrl, {
+            ...fetchOptions,
+            userAgent: crawler.userAgent,
+          });
+          const crawlerTitle = extractTitle(cRes.text);
+          const crawlerCanonical = extractCanonicalHref(cRes.text);
+          const crawlerChallenge = detectBotChallenge(cRes.text);
+          const reasons: string[] = [];
+
+          if (browserErr) {
+            reasons.push(`browser baseline failed: ${browserErr}`);
+          } else {
+            if (browserStatus !== cRes.status) {
+              reasons.push(`status diff: browser=${browserStatus} vs ${crawler.name}=${cRes.status}`);
+            }
+            if (!browserChallenge && crawlerChallenge) {
+              reasons.push(`${crawler.name} received bot challenge/block page while browser did not`);
+            }
+            if (browserStatus === 200 && cRes.status === 200) {
+              if (browserTitle && !crawlerTitle) {
+                reasons.push(`${crawler.name} missing <title> (browser="${browserTitle}")`);
+              } else if (browserTitle && crawlerTitle && browserTitle !== crawlerTitle) {
+                reasons.push(`title diff: browser="${browserTitle}" vs ${crawler.name}="${crawlerTitle}"`);
+              }
+              if (browserCanonical && crawlerCanonical && browserCanonical !== crawlerCanonical) {
+                reasons.push(`canonical diff: browser="${browserCanonical}" vs ${crawler.name}="${crawlerCanonical}"`);
+              }
+            }
+          }
+
+          const diff: UaDiffEntry = {
+            url: targetUrl,
+            crawler: crawler.name,
+            crawlerUserAgent: crawler.userAgent,
+            browserStatus,
+            crawlerStatus: cRes.status,
+            browserTitle,
+            crawlerTitle,
+            browserCanonical,
+            crawlerCanonical,
+            challengeDetected: crawlerChallenge,
+            diverged: reasons.length > 0,
+            reasons,
+          };
+          uaDiffs.push(diff);
+          checks.push({
+            url: `${targetUrl} [ua:${crawler.name}]`,
+            kind: 'ua-diff',
+            ok: !diff.diverged,
+            httpStatus: cRes.status,
+            elapsedMs: cRes.elapsedMs,
+            uaDiff: diff,
+            errorMarkersFound: [],
+            failureReason: diff.diverged ? reasons.join('; ') : undefined,
+          });
+        } catch (err) {
+          hadNetworkFailure = true;
+          const msg = err instanceof Error ? err.message : String(err);
+          const diff: UaDiffEntry = {
+            url: targetUrl,
+            crawler: crawler.name,
+            crawlerUserAgent: crawler.userAgent,
+            browserStatus,
+            crawlerStatus: null,
+            browserTitle,
+            crawlerTitle: null,
+            browserCanonical,
+            crawlerCanonical: null,
+            challengeDetected: false,
+            diverged: true,
+            reasons: [`${crawler.name} fetch failed: ${msg}`],
+          };
+          uaDiffs.push(diff);
+          checks.push({
+            url: `${targetUrl} [ua:${crawler.name}]`,
+            kind: 'ua-diff',
+            ok: false,
+            httpStatus: null,
+            elapsedMs: Date.now() - started,
+            uaDiff: diff,
+            errorMarkersFound: [],
+            failureReason: `${crawler.name} fetch failed: ${msg}`,
+          });
+        }
+      }
+    }
+  }
+
   const passedCount = checks.filter((c) => c.ok).length;
   const passed = passedCount === checks.length;
   const state: LaneState = passed
@@ -902,6 +1090,7 @@ export async function verifyLiveSite(
     passed,
     state,
     checks,
+    ...(uaDiffs.length > 0 ? { uaDiffs } : {}),
     receipt,
   };
 }
