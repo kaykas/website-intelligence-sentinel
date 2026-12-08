@@ -82,3 +82,33 @@ test('env-var connectors report unconfigured when unset and live when populated'
   const fallbackRes = await new AnthropicLlmConnector(emptyEnv).complete({ prompt: 'Hello' });
   assert.equal(fallbackRes.provider, 'mock');
 });
+
+test('FirecrawlConnector calls Firecrawl v2 scrape endpoint when configured', async () => {
+  let calledUrl = '';
+  let authHeader = '';
+  const mockFetch = async (input, init) => {
+    calledUrl = String(input);
+    authHeader = String(init?.headers?.authorization ?? '');
+    return new Response(
+      JSON.stringify({
+        success: true,
+        data: {
+          markdown: '# Example Winery',
+          metadata: { title: 'Example Winery', statusCode: 200 },
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  };
+
+  const fc = new FirecrawlConnector(
+    { WIS_FIRECRAWL_API_KEY: 'fc-test-key' },
+    { fetchImpl: mockFetch }
+  );
+  const page = await fc.scrapeUrl('https://example.com/wines');
+  assert.equal(calledUrl, 'https://api.firecrawl.dev/v2/scrape');
+  assert.equal(authHeader, 'Bearer fc-test-key');
+  assert.equal(page.status, 200);
+  assert.equal(page.title, 'Example Winery');
+  assert.equal(page.markdown, '# Example Winery');
+});

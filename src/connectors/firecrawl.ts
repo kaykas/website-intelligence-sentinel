@@ -40,7 +40,7 @@ export class FirecrawlConnector implements CrawlerConnector {
 
     const response = await connectorFetch(
       'Firecrawl API',
-      'https://api.firecrawl.dev/v1/scrape',
+      'https://api.firecrawl.dev/v2/scrape',
       {
         method: 'POST',
         headers: {
